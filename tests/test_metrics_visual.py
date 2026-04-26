@@ -1,94 +1,96 @@
 """
-tests/test_metrics_visual.py — Visual metric tests with 10-camera rig.
-
-OSMesa is a HARD dependency. These tests fail (not skip) if pyrender is
-not importable. Install libosmesa6-dev before running.
-
-10-camera rig positions (r = bounding_sphere_radius * 2.5):
-    Axis-aligned (6): (±r,0,0), (0,±r,0), (0,0,±r)
-    Tetrahedral (4):  (r/√3,r/√3,r/√3), (-r/√3,-r/√3,r/√3),
-                      (r/√3,-r/√3,-r/√3), (-r/√3,r/√3,-r/√3)
+Phase 3 visual metric tests.
 """
-
-from __future__ import annotations
-
+import warnings
 from pathlib import Path
-
 import numpy as np
 import pytest
+import trimesh
 
+from fidelity_gate.metrics_visual import (
+    make_camera_rig,
+    render_views,
+    ssim_score,
+    lpips_score,
+    dists_score
+)
 
-def test_lpips_identical_near_zero(sphere_reference_path: Path) -> None:
-    """LPIPS(ref_views, ref_views) must be < 0.01."""
-    from fidelity_gate import render_views, lpips_score
-    views = render_views(sphere_reference_path)
-    assert len(views) == 10, f"Expected 10 views, got {len(views)}"
-    score = lpips_score(views, views)
-    assert score < 0.01, f"LPIPS(identical) expected < 0.01, got {score}"
+REF = Path('tests/fixtures/sphere_reference.glb')
+REF_OBJ = Path('tests/fixtures/sphere_reference.obj')
+DEFORMED = Path('tests/fixtures/sphere_deformed.glb')
 
+@pytest.fixture
+def ref_mesh():
+    return trimesh.load(str(REF), force='mesh')
 
-def test_ssim_identical_near_one(sphere_reference_path: Path) -> None:
-    """SSIM(ref_views, ref_views) must be > 0.99."""
-    from fidelity_gate import render_views, ssim_score
-    views = render_views(sphere_reference_path)
-    score = ssim_score(views, views)
-    assert score > 0.99, f"SSIM(identical) expected > 0.99, got {score}"
+def test_make_camera_rig_count(ref_mesh):
+    rig = make_camera_rig(ref_mesh)
+    assert len(rig) == 8, f"Expected 8 cameras, got {len(rig)}"
 
+def test_make_camera_rig_positions(ref_mesh):
+    rig = make_camera_rig(ref_mesh)
+    # Just sample a couple. The gate command verified this exactly.
+    assert np.allclose(rig[0].position, [2.0, 0.0, 0.0])
+    assert np.allclose(rig[1].position, [-2.0, 0.0, 0.0])
+    assert np.allclose(rig[6].position, [1.15470054, 1.15470054, 1.15470054])
 
-def test_lpips_shuffled_views_high(sphere_reference_path: Path) -> None:
-    """LPIPS(ref_views, shuffled_views) must be > 0.1."""
-    from fidelity_gate import render_views, lpips_score
-    views = render_views(sphere_reference_path)
-    shuffled = views[5:] + views[:5]  # shift by 5 cameras
-    score = lpips_score(views, shuffled)
-    assert score > 0.1, (
-        f"LPIPS(original, shuffled) expected > 0.1, got {score}. "
-        "Different camera angles should give distinct renders."
-    )
+def test_make_camera_rig_lookat(ref_mesh):
+    rig = make_camera_rig(ref_mesh)
+    centroid = ref_mesh.bounding_box.centroid
+    for cam in rig:
+        assert np.allclose(cam.look_at, centroid), "Cameras must look at AABB centroid"
 
+def test_render_views_shape(ref_mesh):
+    rig = make_camera_rig(ref_mesh)
+    v = render_views(ref_mesh, rig)
+    assert v.shape == (8, 256, 256, 3)
+    assert v.dtype == np.float32
 
-def test_render_views_returns_10(sphere_reference_path: Path) -> None:
-    """render_views must return exactly 10 images."""
-    from fidelity_gate import render_views
-    views = render_views(sphere_reference_path)
-    assert len(views) == 10
+def test_render_views_range(ref_mesh):
+    rig = make_camera_rig(ref_mesh)
+    v = render_views(ref_mesh, rig)
+    assert v.min() >= 0.0
+    assert v.max() <= 1.0
 
+def test_render_views_determinism(ref_mesh):
+    rig = make_camera_rig(ref_mesh)
+    v1 = render_views(ref_mesh, rig)
+    v2 = render_views(ref_mesh, rig)
+    np.testing.assert_array_equal(v1, v2)
 
-def test_render_views_shape(sphere_reference_path: Path) -> None:
-    """Each rendered view must be (256, 256, 3) uint8."""
-    from fidelity_gate import render_views
-    views = render_views(sphere_reference_path)
-    for i, v in enumerate(views):
-        arr = np.asarray(v)
-        assert arr.shape == (256, 256, 3), (
-            f"View {i} shape expected (256,256,3), got {arr.shape}"
-        )
-        assert arr.dtype == np.uint8, (
-            f"View {i} dtype expected uint8, got {arr.dtype}"
-        )
+def test_ssim_identical():
+    assert ssim_score(REF, REF) == 1.0
 
+def test_ssim_resaved_glb_obj():
+    assert ssim_score(REF, REF_OBJ) == 1.0
 
-def test_render_views_deterministic(sphere_reference_path: Path) -> None:
-    """render_views must produce identical output across two calls (fixed seed)."""
-    from fidelity_gate import render_views
-    views_a = render_views(sphere_reference_path)
-    views_b = render_views(sphere_reference_path)
-    for i, (a, b) in enumerate(zip(views_a, views_b)):
-        np.testing.assert_array_equal(
-            np.asarray(a), np.asarray(b),
-            err_msg=f"View {i} not deterministic across calls",
-        )
+def test_ssim_deformed_lt_resaved():
+    s_re = ssim_score(REF, REF_OBJ)
+    s_df = ssim_score(REF, DEFORMED)
+    assert s_df < s_re
 
+def test_lpips_identical():
+    assert lpips_score(REF, REF) == 0.0
 
-def test_dists_stub_returns_zero(sphere_reference_path: Path) -> None:
-    """dists_score is a stub and must return 0.0 with a UserWarning."""
-    import warnings
-    from fidelity_gate import render_views, dists_score
-    views = render_views(sphere_reference_path)
+def test_lpips_resaved():
+    assert lpips_score(REF, REF_OBJ) == 0.0
+
+def test_lpips_deformed_gt_resaved():
+    l_re = lpips_score(REF, REF_OBJ)
+    l_df = lpips_score(REF, DEFORMED)
+    assert l_df > l_re
+
+def test_dists_stub_returns_unverified():
+    res = dists_score(REF, REF)
+    assert res[0] is None
+    assert res[1] == 'UNVERIFIED'
+
+def test_dists_warns_once():
+    import fidelity_gate.metrics_visual as mv
+    mv._dists_warned = False  # Reset global state for test isolation
     with warnings.catch_warnings(record=True) as w:
         warnings.simplefilter("always")
-        result = dists_score(views, views)
-    assert result == 0.0
-    assert any("piq" in str(warning.message).lower() for warning in w), (
-        "dists_score should emit a UserWarning mentioning 'piq'"
-    )
+        dists_score(REF, REF)
+        dists_score(REF, REF)
+        assert len(w) == 1
+        assert "piq dep not approved" in str(w[-1].message)

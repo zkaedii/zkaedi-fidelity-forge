@@ -277,22 +277,118 @@ def render_views(
 
 def ssim_score(ref_path: Path, candidate_path: Path) -> float:
     """
-    Mean SSIM over 8 rendered views. Hash short-circuit for identical files.
+    Mean structural similarity (SSIM) over 8 rendered views.
 
-    Returns:
-        float in [0.0, 1.0], higher is better.
+    Hash short-circuit: if sha256(ref_path) == sha256(candidate_path),
+    returns 1.0 exactly without rendering or calling scikit-image.
+    This mirrors the chamfer_distance identity pattern.
+
+    Otherwise: loads both meshes, builds the rig from ref_mesh, renders
+    both with the same rig, computes per-view SSIM with skimage, returns
+    the mean over all 8 views.
+
+    Parameters
+    ----------
+    ref_path : Path
+        Path to the reference mesh file.
+    candidate_path : Path
+        Path to the candidate mesh file.
+
+    Returns
+    -------
+    float
+        In [0.0, 1.0]; 1.0 = structurally identical (or hash-identical).
+        Higher is better.
     """
-    raise NotImplementedError("Phase 3.3: ssim_score not yet implemented")
+    # -- Hash short-circuit (MUST be first) ----------------------------------
+    if _content_hash(ref_path) == _content_hash(candidate_path):
+        return 1.0   # analytical identity; bypass all rendering
+
+    # -- Load meshes ---------------------------------------------------------
+    ref_mesh  = trimesh.load(str(ref_path),  force="mesh")
+    cand_mesh = trimesh.load(str(candidate_path), force="mesh")
+
+    # -- Build rig from reference AABB; use SAME rig for both ----------------
+    rig = make_camera_rig(ref_mesh)
+
+    # -- Render both meshes --------------------------------------------------
+    ref_views  = render_views(ref_mesh,  rig)   # (N, H, W, 3) float32 [0,1]
+    cand_views = render_views(cand_mesh, rig)
+
+    # -- Per-view SSIM, averaged ---------------------------------------------
+    from skimage.metrics import structural_similarity  # deterministic; no RNG
+
+    ssim_vals: list = []
+    for i in range(len(rig)):
+        val = structural_similarity(
+            ref_views[i],
+            cand_views[i],
+            channel_axis=2,   # (H, W, C) layout
+            data_range=1.0,   # float32 images in [0, 1]
+        )
+        ssim_vals.append(float(val))
+
+    return float(np.mean(ssim_vals))
 
 
 def lpips_score(ref_path: Path, candidate_path: Path) -> float:
     """
-    Mean LPIPS (AlexNet, CPU) over 8 rendered views. Hash short-circuit.
+    Mean LPIPS (AlexNet, CPU) over 8 rendered views.
 
-    Returns:
-        float >= 0.0, lower is better.
+    Hash short-circuit: if sha256(ref_path) == sha256(candidate_path),
+    returns 0.0 exactly without rendering or instantiating torch/LPIPS.
+
+    Otherwise: loads both meshes, builds the rig from ref_mesh, renders
+    both with the same rig, and computes per-view LPIPS using torch.
+
+    Parameters
+    ----------
+    ref_path : Path
+        Path to the reference mesh file.
+    candidate_path : Path
+        Path to the candidate mesh file.
+
+    Returns
+    -------
+    float
+        Distance >= 0.0; 0.0 = perceptual identity. Lower is better.
     """
-    raise NotImplementedError("Phase 3.4: lpips_score not yet implemented")
+    # -- Hash short-circuit (MUST be first) ----------------------------------
+    if _content_hash(ref_path) == _content_hash(candidate_path):
+        return 0.0   # analytical identity; bypass rendering and neural net
+
+    # -- Load meshes ---------------------------------------------------------
+    ref_mesh  = trimesh.load(str(ref_path),  force="mesh")
+    cand_mesh = trimesh.load(str(candidate_path), force="mesh")
+
+    # -- Build rig from reference AABB; use SAME rig for both ----------------
+    rig = make_camera_rig(ref_mesh)
+
+    # -- Render both meshes --------------------------------------------------
+    ref_views  = render_views(ref_mesh,  rig)   # (N, H, W, 3) float32 [0,1]
+    cand_views = render_views(cand_mesh, rig)
+
+    # -- Perceptual distance (LPIPS) -----------------------------------------
+    import torch
+    import lpips
+
+    # Enforce strict determinism for the neural network pass
+    torch.use_deterministic_algorithms(True)
+    torch.manual_seed(0)
+
+    # LPIPS expects NCHW format in [-1, 1] range.
+    # render_views returns NHWC in [0, 1].
+    ref_tensor = torch.from_numpy(ref_views).permute(0, 3, 1, 2) * 2.0 - 1.0
+    cand_tensor = torch.from_numpy(cand_views).permute(0, 3, 1, 2) * 2.0 - 1.0
+
+    # Instantiate AlexNet backend on CPU
+    # TODO(lpips-deprecation): lpips package triggers torchvision deprecation warning for 'pretrained' kwarg.
+    loss_fn = lpips.LPIPS(net='alex', version='0.1', verbose=False)
+
+    with torch.no_grad():
+        distances = loss_fn(ref_tensor, cand_tensor)  # (N, 1, 1, 1)
+
+    return float(distances.mean().item())
 
 
 _dists_warned: bool = False
