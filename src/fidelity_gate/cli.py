@@ -1,129 +1,164 @@
-"""
-fidelity_gate.cli — Command-line interface for single-asset evaluation.
-
-Entry point: ``python -m fidelity_gate.cli evaluate``
-Installed script: ``fidelity-gate evaluate`` (via pyproject.toml)
-
-Subcommands:
-    evaluate   Run the full gate pipeline on one asset.
-
-Gate semantics: every invocation produces exactly one JSONL record.
-Sealed-asset re-evaluation requires --new-evidence-token.
-"""
-
-from __future__ import annotations
-
 import argparse
-import json
 import sys
+import json
+import traceback
+from typing import Optional, List
 from pathlib import Path
 
+from fidelity_gate import composite_score, classify, seal_verdict
+from fidelity_gate.registry import append_entry, verify_registry
+from fidelity_gate.registry import _encode_float
 
-def _build_parser() -> argparse.ArgumentParser:
-    """Build and return the top-level argument parser."""
-    parser = argparse.ArgumentParser(
-        prog="fidelity_gate.cli",
-        description=(
-            "ZKAEDI Fidelity Gate — per-asset 3D evaluation with JSONL evidence trail.\n"
-            "Issues PASS / FAIL / UNVERIFIED verdicts. Never batched."
-        ),
-    )
+def _build_sealed_verdict_dict(sv):
+    v = sv.verdict
+    c = v.composite
+    return {
+        "verdict": {
+            "status": v.status.value,
+            "asset_class": v.asset_class,
+            "pass_threshold": _encode_float(v.pass_threshold),
+            "fail_threshold": _encode_float(v.fail_threshold),
+            "reason": v.reason,
+            "composite": {
+                "score": _encode_float(c.score),
+                "geo_subscore": _encode_float(c.geo_subscore),
+                "vis_subscore": _encode_float(c.vis_subscore),
+                "top_subscore": _encode_float(c.top_subscore),
+                "weights": [_encode_float(w) for w in c.weights],
+                "asset_class": c.asset_class,
+                "chamfer": _encode_float(c.chamfer),
+                "ssim": _encode_float(c.ssim),
+                "lpips": _encode_float(c.lpips),
+                "quad_ratio_delta": _encode_float(c.quad_ratio_delta),
+                "nm_edges_match": c.nm_edges_match,
+                "edge_flow_regularity": _encode_float(c.edge_flow_regularity),
+                "warnings": list(c.warnings),
+            }
+        },
+        "reference_hash": sv.reference_hash,
+        "candidate_hash": sv.candidate_hash,
+        "seal": sv.seal,
+        "seal_schema_version": sv.seal_schema_version
+    }
+
+def cmd_evaluate(args: argparse.Namespace) -> int:
+    try:
+        ref_path = Path(args.reference).resolve()
+        cand_path = Path(args.candidate).resolve()
+        
+        if not ref_path.exists():
+            print(f"Error: Reference file not found: {ref_path}", file=sys.stderr)
+            return 1
+        if not cand_path.exists():
+            print(f"Error: Candidate file not found: {cand_path}", file=sys.stderr)
+            return 1
+            
+        cs = composite_score(ref_path, cand_path, args.asset_class)
+        v = classify(cs, args.asset_class)
+        sv = seal_verdict(v, ref_path, cand_path)
+        
+        reg_path = None
+        if args.registry:
+            reg_path = Path(args.registry).resolve()
+            append_entry(sv, reg_path)
+            
+        if args.output == 'json':
+            print(json.dumps({"sealed_verdict": _build_sealed_verdict_dict(sv)}, indent=2))
+        else:
+            reg_display = str(reg_path) if reg_path else "(not appended)"
+            print(f"Asset class:        {args.asset_class}")
+            print(f"Reference:          {args.reference}")
+            print(f"Candidate:          {args.candidate}")
+            print(f"Status:             {v.status.value}")
+            print(f"Score:              {c.score if 'c' in locals() else sv.verdict.composite.score:.4f}")
+            print(f"PASS threshold:     {v.pass_threshold:.4f}")
+            print(f"FAIL threshold:     {v.fail_threshold:.4f}")
+            print(f"Reason:             {v.reason}")
+            print(f"Seal:               {sv.seal}")
+            print(f"Registry:           {reg_display}")
+            
+        return 0
+    except Exception as e:
+        if getattr(args, 'debug', False):
+            traceback.print_exc(file=sys.stderr)
+        else:
+            print(f"Error during evaluation: {e}", file=sys.stderr)
+        return 1
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    try:
+        reg_path = Path(args.registry).resolve()
+        ref_dir = Path(args.reference_dir).resolve()
+        cand_dir = Path(args.candidate_dir).resolve()
+        
+        if not reg_path.exists():
+            print(f"Error: Registry file not found: {reg_path}", file=sys.stderr)
+            return 1
+        if not ref_dir.exists() or not ref_dir.is_dir():
+            print(f"Error: Reference dir not found: {ref_dir}", file=sys.stderr)
+            return 1
+        if not cand_dir.exists() or not cand_dir.is_dir():
+            print(f"Error: Candidate dir not found: {cand_dir}", file=sys.stderr)
+            return 1
+            
+        results = verify_registry(reg_path, ref_dir, cand_dir)
+        
+        if args.output == 'json':
+            out = []
+            for r in results:
+                out.append({
+                    "entry_id": r[0],
+                    "status": "OK" if r[1] else "FAILED",
+                    "reason": r[2] if r[2] else "(clean)"
+                })
+            print(json.dumps(out, indent=2))
+        else:
+            print(f"{'entry_id':<35} {'status':<10} {'reason'}")
+            print(f"{'-'*35} {'-'*10} {'-'*32}")
+            for r in results:
+                eid = r[0]
+                status = "OK" if r[1] else "FAILED"
+                reason = r[2] if r[2] else "(clean)"
+                print(f"{eid:<35} {status:<10} {reason}")
+                
+        all_ok = all(r[1] for r in results)
+        return 0 if all_ok else 1
+    except Exception as e:
+        if getattr(args, 'debug', False):
+            traceback.print_exc(file=sys.stderr)
+        else:
+            print(f"Error during verification: {e}", file=sys.stderr)
+        return 1
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="ZKAEDI Fidelity Forge CLI")
+    parser.add_argument('--debug', action='store_true', help="Enable debug tracebacks")
     subparsers = parser.add_subparsers(dest="command", required=True)
-
-    # ── evaluate subcommand ─────────────────────────────────────────────────
-    ev = subparsers.add_parser(
-        "evaluate",
-        help="Evaluate a single 3D asset against a ground-truth reference.",
-    )
-    ev.add_argument(
-        "--asset",
-        required=True,
-        type=Path,
-        metavar="PATH",
-        help="Path to the candidate 3D asset (GLB/OBJ/PLY).",
-    )
-    ev.add_argument(
-        "--ground-truth",
-        required=False,
-        default=None,
-        type=Path,
-        metavar="PATH",
-        help=(
-            "Path to the ground-truth reference mesh. "
-            "If omitted, verdict is UNVERIFIED."
-        ),
-    )
-    ev.add_argument(
-        "--asset-class",
-        required=True,
-        choices=["character", "vehicle", "organic", "hard_surface", "environment"],
-        metavar="CLASS",
-        help=(
-            "Asset class for composite weight selection. "
-            "One of: character, vehicle, organic, hard_surface, environment."
-        ),
-    )
-    ev.add_argument(
-        "--output",
-        required=True,
-        type=Path,
-        metavar="PATH",
-        help="Output JSONL file. One record is appended per invocation.",
-    )
-    ev.add_argument(
-        "--seal",
-        action="store_true",
-        default=False,
-        help=(
-            "Check sealed-canary registry before evaluating. "
-            "If a sealed PASS exists, raises SealedRecordError unless "
-            "--new-evidence-token is supplied."
-        ),
-    )
-    ev.add_argument(
-        "--new-evidence-token",
-        default=None,
-        metavar="TOKEN",
-        help=(
-            "Human-authored justification string to authorize re-evaluation "
-            "of a sealed asset (e.g. 'RE-EVAL-2026-001')."
-        ),
-    )
-    return parser
-
-
-def _cmd_evaluate(args: argparse.Namespace) -> int:
-    """
-    Execute the evaluate subcommand.
-
-    Returns
-    -------
-    int
-        Exit code: 0 = PASS, 1 = FAIL, 2 = UNVERIFIED, 3 = error.
-    """
-    # Phase 6 implements this body. Stub raises NotImplementedError.
-    raise NotImplementedError("Phase 6: implement _cmd_evaluate")
-
-
-def main(argv: list[str] | None = None) -> None:
-    """
-    CLI entry point.
-
-    Parameters
-    ----------
-    argv : list[str] or None
-        Argument list. If None, reads from ``sys.argv[1:]``.
-    """
-    parser = _build_parser()
-    args = parser.parse_args(argv)
-
-    if args.command == "evaluate":
-        exit_code = _cmd_evaluate(args)
-        sys.exit(exit_code)
-    else:
-        parser.print_help()
-        sys.exit(1)
-
+    
+    parser_eval = subparsers.add_parser('evaluate')
+    parser_eval.add_argument('--reference', required=True)
+    parser_eval.add_argument('--candidate', required=True)
+    parser_eval.add_argument('--asset-class', required=True, 
+                             choices=['default', 'vessel', 'character', 'artifact', 'environment', 'creature'])
+    parser_eval.add_argument('--registry', required=False)
+    parser_eval.add_argument('--output', choices=['json', 'table'], default='json')
+    parser_eval.set_defaults(func=cmd_evaluate)
+    
+    parser_verify = subparsers.add_parser('verify')
+    parser_verify.add_argument('--registry', required=True)
+    parser_verify.add_argument('--reference-dir', required=True)
+    parser_verify.add_argument('--candidate-dir', required=True)
+    parser_verify.add_argument('--output', choices=['json', 'table'], default='table')
+    parser_verify.set_defaults(func=cmd_verify)
+    
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as e:
+        # argparse calls sys.exit(2) on error, catch and return instead
+        return e.code
+        
+    return args.func(args)
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
+

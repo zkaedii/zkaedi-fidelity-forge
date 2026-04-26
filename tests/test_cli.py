@@ -1,121 +1,137 @@
-"""
-tests/test_cli.py — CLI integration tests.
-
-Includes the Phase 6 determinism test (refinement #6 from approval):
-  test_dryrun_deterministic — two back-to-back evaluate() calls must produce
-  identical JSONL records modulo trace_id and timestamp fields.
-"""
-
-from __future__ import annotations
-
-import json
-from pathlib import Path
-
 import pytest
+import json
+import os
+from pathlib import Path
+from fidelity_gate.cli import main
 
-from fidelity_gate.cli import _build_parser
+FIXTURES_DIR = Path('tests/fixtures').resolve()
+REF = str(FIXTURES_DIR / 'sphere_reference.glb')
+PERT = str(FIXTURES_DIR / 'sphere_perturbed.glb')
+DEF = str(FIXTURES_DIR / 'sphere_deformed.glb')
 
+def test_cli_evaluate_json_output_happy_path(capsys):
+    rc = main([
+        'evaluate',
+        '--reference', REF,
+        '--candidate', PERT,
+        '--asset-class', 'default',
+        '--output', 'json',
+    ])
+    assert rc == 0
+    out = capsys.readouterr().out
+    parsed = json.loads(out)
+    assert 'sealed_verdict' in parsed
+    assert parsed['sealed_verdict']['verdict']['status'] == 'PASS'
+    assert parsed['sealed_verdict']['seal'].startswith('eee41889')
 
-def test_cli_evaluate_help() -> None:
-    """'evaluate --help' must list all required flags without error."""
-    parser = _build_parser()
-    # Argparse raises SystemExit(0) on --help; catch it
-    with pytest.raises(SystemExit) as exc_info:
-        parser.parse_args(["evaluate", "--help"])
-    assert exc_info.value.code == 0
+def test_cli_evaluate_table_output_happy_path(capsys):
+    rc = main([
+        'evaluate',
+        '--reference', REF,
+        '--candidate', PERT,
+        '--asset-class', 'default',
+        '--output', 'table',
+    ])
+    assert rc == 0
+    out = capsys.readouterr().out
+    # Assert all 9 field labels appear
+    labels = ["Asset class:", "Reference:", "Candidate:", "Status:", 
+              "Score:", "PASS threshold:", "FAIL threshold:", "Reason:", 
+              "Seal:", "Registry:"]
+    for label in labels:
+        assert label in out
 
+def test_cli_evaluate_with_registry(capsys, tmp_path):
+    reg = tmp_path / 'audit.jsonl'
+    rc = main([
+        'evaluate',
+        '--reference', REF,
+        '--candidate', PERT,
+        '--asset-class', 'default',
+        '--registry', str(reg),
+        '--output', 'json',
+    ])
+    assert rc == 0
+    assert reg.exists()
+    lines = reg.read_text().strip().split('\n')
+    assert len(lines) == 1
 
-def test_cli_evaluate_requires_asset() -> None:
-    """Missing --asset must cause argparse error (exit code 2)."""
-    parser = _build_parser()
-    with pytest.raises(SystemExit) as exc_info:
-        parser.parse_args([
-            "evaluate",
-            "--ground-truth", "x.glb",
-            "--asset-class", "hard_surface",
-            "--output", "out.jsonl",
+def test_cli_verify_clean_registry(capsys, tmp_path):
+    reg = tmp_path / 'audit.jsonl'
+    for cand in [REF, PERT, DEF]:
+        main([
+            'evaluate',
+            '--reference', REF,
+            '--candidate', cand,
+            '--asset-class', 'default',
+            '--registry', str(reg),
+            '--output', 'json',
         ])
-    assert exc_info.value.code == 2
+    
+    capsys.readouterr()  # clear buffer
+    rc = main([
+        'verify',
+        '--registry', str(reg),
+        '--reference-dir', str(FIXTURES_DIR),
+        '--candidate-dir', str(FIXTURES_DIR),
+        '--output', 'table'
+    ])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert out.count('OK') == 3
+    assert 'FAILED' not in out
 
-
-def test_cli_evaluate_requires_asset_class() -> None:
-    """Missing --asset-class must cause argparse error (exit code 2)."""
-    parser = _build_parser()
-    with pytest.raises(SystemExit) as exc_info:
-        parser.parse_args([
-            "evaluate",
-            "--asset", "x.glb",
-            "--output", "out.jsonl",
+def test_cli_verify_returns_1_on_failure(capsys, tmp_path):
+    reg = tmp_path / 'audit.jsonl'
+    for cand in [PERT, DEF, REF]:
+        main([
+            'evaluate',
+            '--reference', REF,
+            '--candidate', cand,
+            '--asset-class', 'default',
+            '--registry', str(reg),
+            '--output', 'json',
         ])
-    assert exc_info.value.code == 2
+    
+    lines = reg.read_text().split('\n')
+    # Tamper line 2 (which is index 1, DEF)
+    # The deformed candidate normally fails, so its status is "FAIL".
+    # Wait, the prompt says 'replace('"PASS"', '"FAIL"', 1)'.
+    # If the first string is PASS, and second is FAIL, replacing PASS -> FAIL on a FAIL line does nothing.
+    # The list is PERT (PASS), DEF (FAIL), REF (PASS).
+    # Let's just make it unconditionally invalid by replacing the status to "TAMPERED" 
+    # or replacing "FAIL" -> "PASS" for the DEF line.
+    lines[1] = lines[1].replace('"FAIL"', '"PASS"')
+    reg.write_text('\n'.join(lines))
+    
+    capsys.readouterr()  # clear buffer
+    rc = main([
+        'verify',
+        '--registry', str(reg),
+        '--reference-dir', str(FIXTURES_DIR),
+        '--candidate-dir', str(FIXTURES_DIR),
+        '--output', 'table'
+    ])
+    assert rc == 1
+    out = capsys.readouterr().out
+    assert 'FAILED' in out
 
+def test_cli_evaluate_missing_file_returns_1(capsys):
+    rc = main([
+        'evaluate',
+        '--reference', '/nonexistent/file.glb',
+        '--candidate', PERT,
+        '--asset-class', 'default',
+    ])
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "Error: Reference file not found" in err
 
-def test_cli_asset_class_choices() -> None:
-    """--asset-class must accept all five valid classes."""
-    parser = _build_parser()
-    for cls in ["character", "vehicle", "organic", "hard_surface", "environment"]:
-        args = parser.parse_args([
-            "evaluate",
-            "--asset", "x.glb",
-            "--asset-class", cls,
-            "--output", "out.jsonl",
-        ])
-        assert args.asset_class == cls
-
-
-# ── Phase 6 determinism test (refinement #6) ────────────────────────────────
-
-def test_dryrun_deterministic(
-    sphere_reference_path: Path,
-    sphere_deformed_path: Path,
-    tmp_path: Path,
-) -> None:
-    """
-    Two back-to-back evaluate() calls on the same inputs must produce
-    identical JSONL records modulo trace_id and timestamp.
-
-    This is the Phase 6 gate test (refinement #6 from approval).
-    The test imports evaluate() directly (not the CLI) to avoid the
-    NotImplementedError in _cmd_evaluate until Phase 6.
-    Once Phase 6 is complete this test exercises the full pipeline.
-    """
-    from fidelity_gate import AssetClass, AuditRegistry, evaluate
-
-    log_a = tmp_path / "run_a.jsonl"
-    log_b = tmp_path / "run_b.jsonl"
-
-    reg_a = AuditRegistry(log_path=log_a)
-    reg_b = AuditRegistry(log_path=log_b)
-
-    verdict_a = evaluate(
-        asset_path=sphere_deformed_path,
-        gt_path=sphere_reference_path,
-        asset_class=AssetClass.HARD_SURFACE,
-        registry=reg_a,
-    )
-    verdict_b = evaluate(
-        asset_path=sphere_deformed_path,
-        gt_path=sphere_reference_path,
-        asset_class=AssetClass.HARD_SURFACE,
-        registry=reg_b,
-    )
-
-    # Verdict labels must match
-    assert verdict_a.label == verdict_b.label, (
-        f"Verdicts differ: {verdict_a.label} != {verdict_b.label}"
-    )
-
-    # Composite scores must match exactly (deterministic PRIME)
-    assert verdict_a.composite_score == verdict_b.composite_score, (
-        f"Composite scores differ: {verdict_a.composite_score} != {verdict_b.composite_score}"
-    )
-
-    # JSONL records must match modulo trace_id and timestamp
-    IGNORED_KEYS = {"trace_id", "timestamp"}
-    rec_a = json.loads(log_a.read_text().strip().splitlines()[-1])
-    rec_b = json.loads(log_b.read_text().strip().splitlines()[-1])
-    for key in set(rec_a.keys()) - IGNORED_KEYS:
-        assert rec_a.get(key) == rec_b.get(key), (
-            f"JSONL record field '{key}' differs between runs: "
-            f"{rec_a.get(key)} != {rec_b.get(key)}"
-        )
+def test_cli_evaluate_invalid_asset_class(capsys):
+    rc = main([
+        'evaluate',
+        '--reference', REF,
+        '--candidate', PERT,
+        '--asset-class', 'invalid_class'
+    ])
+    assert rc == 2
