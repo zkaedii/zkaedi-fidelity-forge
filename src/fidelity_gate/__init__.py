@@ -7,7 +7,7 @@ modules (metrics_geometry, metrics_visual, etc.) are private.
 Downstream usage::
 
     from fidelity_gate import evaluate, AuditRegistry, AssetClass, VerdictLabel
-    from fidelity_gate import SealedRecordError, CanaryRegistry
+    from fidelity_gate import SealedRecordError, SealedVerdict
 
 Version: 0.1.0
 """
@@ -47,9 +47,9 @@ from fidelity_gate.verdict import (
     SealedRecordError,
 )
 from fidelity_gate.canary import (
-    CanaryRegistry,
-    seal_canary,
-    is_sealed,
+    SealedVerdict,
+    seal_verdict,
+    verify_seal,
 )
 from fidelity_gate.registry import (
     AuditRegistry,
@@ -155,9 +155,9 @@ __all__: list[str] = [
     "VerdictStatus",
     "classify",
     # Canary
-    "CanaryRegistry",
-    "seal_canary",
-    "is_sealed",
+    "SealedVerdict",
+    "seal_verdict",
+    "verify_seal",
     # Registry
     "AuditRegistry",
     "write_record",
