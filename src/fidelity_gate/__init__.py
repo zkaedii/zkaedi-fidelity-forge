@@ -12,7 +12,7 @@ Downstream usage::
 Version: 0.1.0
 """
 
-from fidelity_gate.exceptions import SealedRecordError
+
 from fidelity_gate.metrics_geometry import (
     GeometryMetrics,
     chamfer_distance,
@@ -42,8 +42,9 @@ from fidelity_gate.composite import (
 )
 from fidelity_gate.verdict import (
     Verdict,
-    VerdictLabel,
-    evaluate,
+    VerdictStatus,
+    classify,
+    SealedRecordError,
 )
 from fidelity_gate.canary import (
     CanaryRegistry,
@@ -151,8 +152,8 @@ __all__: list[str] = [
     "composite_score",
     # Verdict
     "Verdict",
-    "VerdictLabel",
-    "evaluate",
+    "VerdictStatus",
+    "classify",
     # Canary
     "CanaryRegistry",
     "seal_canary",

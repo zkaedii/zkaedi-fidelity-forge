@@ -1,151 +1,108 @@
-"""
-tests/test_verdict.py — Verdict issuance invariant tests.
-
-Key invariants verified:
-  - UNVERIFIED is the default when GT is missing
-  - No silent coercion of UNVERIFIED → PASS
-  - All-zero metrics → FAIL (never PASS)
-  - SealedRecordError for sealed PASS re-evaluation without token
-  - Every evaluate() call writes a JSONL record
-"""
-
-from __future__ import annotations
-
-from pathlib import Path
-
 import pytest
-
-from fidelity_gate import (
-    AssetClass,
-    AuditRegistry,
-    CanaryRegistry,
+from pathlib import Path
+import dataclasses
+from fidelity_gate.composite import composite_score, CompositeScore
+from fidelity_gate.verdict import (
+    classify,
+    VerdictStatus,
     SealedRecordError,
-    VerdictLabel,
-    evaluate,
+    PASS_THRESHOLDS,
+    FAIL_THRESHOLDS,
 )
 
+FIXTURES_DIR = Path('tests/fixtures')
+REF = FIXTURES_DIR / 'sphere_reference.glb'
+DEF = FIXTURES_DIR / 'sphere_deformed.glb'
+PERT = FIXTURES_DIR / 'sphere_perturbed.glb'
 
-@pytest.fixture
-def audit_registry(tmp_path: Path) -> AuditRegistry:
-    return AuditRegistry(log_path=tmp_path / "audit.jsonl")
+CLASSES = ["default", "vessel", "character", "artifact", "environment", "creature"]
 
+def test_classify_reference_passes():
+    for ac in CLASSES:
+        cs = composite_score(REF, REF, ac)
+        v = classify(cs, ac)
+        assert v.status == VerdictStatus.PASS
 
-@pytest.fixture
-def canary_registry(tmp_path: Path) -> CanaryRegistry:
-    return CanaryRegistry(log_path=tmp_path / "seal_log.jsonl")
+def test_classify_perturbed_passes():
+    for ac in CLASSES:
+        cs = composite_score(REF, PERT, ac)
+        v = classify(cs, ac)
+        assert v.status == VerdictStatus.PASS
 
+def test_classify_deformed_fails():
+    for ac in CLASSES:
+        cs = composite_score(REF, DEF, ac)
+        v = classify(cs, ac)
+        assert v.status == VerdictStatus.FAIL
 
-def test_evaluate_no_gt_returns_unverified(
-    sphere_reference_path: Path,
-    audit_registry: AuditRegistry,
-) -> None:
-    """evaluate() with gt_path=None must return UNVERIFIED."""
-    verdict = evaluate(
-        asset_path=sphere_reference_path,
-        gt_path=None,
-        asset_class=AssetClass.HARD_SURFACE,
-        registry=audit_registry,
+def test_classify_with_warnings_returns_unverified():
+    base = composite_score(REF, REF, "default")
+    synthetic = dataclasses.replace(
+        base,
+        warnings=("LPIPS NaN, degraded to SSIM-only",)
     )
-    assert verdict.label == VerdictLabel.UNVERIFIED, (
-        f"Expected UNVERIFIED when GT missing, got {verdict.label}"
+    v = classify(synthetic, "default")
+    assert v.status == VerdictStatus.UNVERIFIED
+    assert "warnings present" in v.reason.lower()
+
+def test_classify_unverified_band():
+    """
+    Constructed (not real fixture) CompositeScore landing between
+    FAIL and PASS thresholds.
+    """
+    base = composite_score(REF, REF, "default")
+    synthetic = dataclasses.replace(
+        base,
+        score=0.60,        # between 0.5076 (FAIL) and 0.7044 (PASS)
+        warnings=()
     )
+    v = classify(synthetic, "default")
+    assert v.status == VerdictStatus.UNVERIFIED
+    assert "uncertain band" in v.reason.lower()
 
+def test_classify_invalid_asset_class_raises():
+    cs = composite_score(REF, REF, "default")
+    with pytest.raises(SealedRecordError, match="Invalid asset class"):
+        classify(cs, "fish")
 
-def test_evaluate_no_gt_writes_jsonl(
-    sphere_reference_path: Path,
-    tmp_path: Path,
-) -> None:
-    """evaluate() must write a JSONL record even for UNVERIFIED."""
-    log = tmp_path / "audit.jsonl"
-    registry = AuditRegistry(log_path=log)
-    evaluate(
-        asset_path=sphere_reference_path,
-        gt_path=None,
-        asset_class=AssetClass.CHARACTER,
-        registry=registry,
-    )
-    assert log.exists(), "JSONL log must be created after evaluate()"
-    lines = [l for l in log.read_text().splitlines() if l.strip()]
-    assert len(lines) == 1, f"Expected 1 JSONL record, got {len(lines)}"
+def test_classify_asset_class_mismatch_raises():
+    cs = composite_score(REF, REF, "vessel")
+    with pytest.raises(SealedRecordError, match="Asset class mismatch"):
+        classify(cs, "character")
 
+def test_verdict_preserves_composite():
+    cs = composite_score(REF, REF, "default")
+    v = classify(cs, "default")
+    assert v.composite is cs
 
-def test_evaluate_no_silent_pass_for_missing_gt(
-    sphere_reference_path: Path,
-    audit_registry: AuditRegistry,
-) -> None:
-    """UNVERIFIED must never be silently coerced to PASS."""
-    verdict = evaluate(
-        asset_path=sphere_reference_path,
-        gt_path=None,
-        asset_class=AssetClass.ORGANIC,
-        registry=audit_registry,
-    )
-    assert verdict.label != VerdictLabel.PASS, (
-        "UNVERIFIED (no GT) must not become PASS"
-    )
+def test_verdict_reason_human_readable():
+    # PASS
+    cs_pass = composite_score(REF, REF, "default")
+    v_pass = classify(cs_pass, "default")
+    assert "score" in v_pass.reason and "PASS_THRESHOLD" in v_pass.reason
+    
+    # FAIL
+    cs_fail = composite_score(REF, DEF, "default")
+    v_fail = classify(cs_fail, "default")
+    assert "score" in v_fail.reason and "FAIL_THRESHOLD" in v_fail.reason
 
+    # UNVERIFIED warnings
+    synthetic_warn = dataclasses.replace(cs_pass, warnings=("some warning",))
+    v_warn = classify(synthetic_warn, "default")
+    assert "warnings present" in v_warn.reason.lower()
+    
+    # UNVERIFIED band
+    synthetic_band = dataclasses.replace(cs_pass, score=0.60)
+    v_band = classify(synthetic_band, "default")
+    assert "uncertain band" in v_band.reason.lower()
 
-def test_evaluate_sealed_pass_raises_without_token(
-    sphere_reference_path: Path,
-    audit_registry: AuditRegistry,
-    canary_registry: CanaryRegistry,
-) -> None:
-    """Sealed PASS re-evaluation without token must raise SealedRecordError."""
-    # Seal the asset first
-    canary_registry.seal("sphere_ref", sphere_reference_path, "PASS")
-    with pytest.raises(SealedRecordError):
-        evaluate(
-            asset_path=sphere_reference_path,
-            gt_path=sphere_reference_path,
-            asset_class=AssetClass.HARD_SURFACE,
-            registry=audit_registry,
-            canary=canary_registry,
-            sealed=True,
-            new_evidence_token=None,
-        )
+def test_classify_deterministic():
+    cs1 = composite_score(REF, PERT, "character")
+    v1 = classify(cs1, "character")
+    cs2 = composite_score(REF, PERT, "character")
+    v2 = classify(cs2, "character")
+    assert v1 == v2
 
-
-def test_evaluate_sealed_pass_with_token_proceeds(
-    sphere_reference_path: Path,
-    audit_registry: AuditRegistry,
-    canary_registry: CanaryRegistry,
-) -> None:
-    """Sealed PASS re-evaluation WITH token must not raise and return a verdict."""
-    canary_registry.seal("sphere_ref_2", sphere_reference_path, "PASS")
-    verdict = evaluate(
-        asset_path=sphere_reference_path,
-        gt_path=sphere_reference_path,
-        asset_class=AssetClass.HARD_SURFACE,
-        registry=audit_registry,
-        canary=canary_registry,
-        sealed=True,
-        new_evidence_token="RE-EVAL-2026-001",
-    )
-    assert verdict.label in {VerdictLabel.PASS, VerdictLabel.FAIL, VerdictLabel.UNVERIFIED}
-
-
-def test_evaluate_verdict_is_per_asset(
-    sphere_reference_path: Path,
-    sphere_deformed_path: Path,
-    tmp_path: Path,
-) -> None:
-    """Two distinct assets must each get an independent verdict and record."""
-    log = tmp_path / "audit.jsonl"
-    registry = AuditRegistry(log_path=log)
-    verdict_a = evaluate(
-        asset_path=sphere_reference_path,
-        gt_path=None,
-        asset_class=AssetClass.CHARACTER,
-        registry=registry,
-    )
-    verdict_b = evaluate(
-        asset_path=sphere_deformed_path,
-        gt_path=None,
-        asset_class=AssetClass.CHARACTER,
-        registry=registry,
-    )
-    # Two records must be written
-    lines = [l for l in log.read_text().splitlines() if l.strip()]
-    assert len(lines) == 2, f"Expected 2 JSONL records, got {len(lines)}"
-    # Each verdict stands independently — not batch-averaged
-    assert verdict_a.asset_path != verdict_b.asset_path
+def test_pass_threshold_strictly_greater_than_fail_threshold():
+    for ac in CLASSES:
+        assert PASS_THRESHOLDS[ac] > FAIL_THRESHOLDS[ac]
