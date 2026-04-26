@@ -1,0 +1,44 @@
+{
+  "request": {
+    "url": "https://queue.fal.run/fal-ai/trellis",
+    "method": "POST",
+    "headers": {
+      "Authorization": "Key <REDACTED>",
+      "Content-Type": "application/json"
+    },
+    "json_body": {
+      "image_urls": ["data:image/png;base64,..."]
+    }
+  },
+  "submit_response": {
+    "status_code": 200,
+    "json": {
+      "request_id": "test-req-123",
+      "status_url": "https://queue.fal.run/fal-ai/trellis/requests/test-req-123/status",
+      "response_url": "https://queue.fal.run/fal-ai/trellis/requests/test-req-123"
+    }
+  },
+  "polling_responses": [
+    {
+      "status_code": 200,
+      "json": {
+        "status": "IN_QUEUE",
+        "queue_position": 1
+      }
+    },
+    {
+      "status_code": 200,
+      "json": {
+        "status": "COMPLETED",
+        "model_mesh": {
+          "url": "https://fal.media/test-glb-123.glb"
+        }
+      }
+    }
+  ],
+  "glb_download_response": {
+    "status_code": 200,
+    "base64_glb_bytes": "Z2xURgIAAAA4AAAAHAAAAEpTT057ImFzc2V0IjogeyJ2ZXJzaW9uIjogIjIuMCJ9fSAAAAAIAAAAQklOAE1PQ0tEQVRBAAAA"
+  },
+  "recorded_at": "2026-04-26T22:00:00Z"
+}

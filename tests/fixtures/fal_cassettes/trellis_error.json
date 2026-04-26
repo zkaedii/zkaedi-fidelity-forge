@@ -1,0 +1,22 @@
+{
+  "request": {
+    "url": "https://queue.fal.run/fal-ai/trellis",
+    "method": "POST",
+    "headers": {
+      "Authorization": "Key <REDACTED>",
+      "Content-Type": "application/json"
+    },
+    "json_body": {
+      "image_urls": ["data:image/png;base64,..."]
+    }
+  },
+  "submit_response": {
+    "status_code": 401,
+    "json": {
+      "detail": "Unauthorized"
+    }
+  },
+  "polling_responses": [],
+  "glb_download_response": null,
+  "recorded_at": "2026-04-26T22:00:00Z"
+}
