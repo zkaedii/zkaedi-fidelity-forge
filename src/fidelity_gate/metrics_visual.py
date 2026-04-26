@@ -1,277 +1,324 @@
 """
-fidelity_gate.metrics_visual — Visual fidelity metrics via multi-view rendering.
+src/fidelity_gate/metrics_visual.py -- Phase 3 visual metrics.
 
-OSMesa hard dependency: this module sets PYOPENGL_PLATFORM="osmesa" before
-importing pyrender. If pyrender is not importable, an ImportError is raised
-with the install command. OSMesa must be present — there is no soft fallback.
+OSMesa hard dependency: PYOPENGL_PLATFORM=osmesa and PYGLET_HEADLESS=1
+are set in fidelity_gate/__init__.py before this module is imported, and
+re-set in _require_pyrender() as belt-and-suspenders.
 
-Install (WSL2): sudo apt install libosmesa6-dev libgl1-mesa-dri
-Install (Windows native): use WSL2 or a Mesa build with osmesa support.
+8-camera rig (SEALED -- do not change without re-sealing Phase 3):
+  6 cardinal axis:  +/-X, +/-Y, +/-Z  (look_at = AABB centroid)
+  2 isometric:      r*(+1,+1,+1)/sqrt(3),  r*(-1,-1,+1)/sqrt(3)
+  r = 2.0 * max(AABB half-extents)
+  fov_y = 60 deg, aspect = 1.0, near = 0.01, far = 10*r
 
-10-camera rig:
-  6 axis-aligned: (±r,0,0), (0,±r,0), (0,0,±r)
-  4 tetrahedral: (r/√3,r/√3,r/√3), (-r/√3,-r/√3,r/√3),
-                 (r/√3,-r/√3,-r/√3), (-r/√3,r/√3,-r/√3)
-  where r = bounding_sphere_radius * 2.5
+Public functions (Phase 3.1 implemented; 3.2-3.5 are NotImplementedError stubs):
+    make_camera_rig  -- build locked 8-pose rig from mesh AABB
+    render_views     -- STUB Phase 3.2
+    ssim_score       -- STUB Phase 3.3
+    lpips_score      -- STUB Phase 3.4
+    dists_score      -- STUB Phase 3.5 (returns UNVERIFIED tuple)
 
-All functions are deterministic given fixed seeds.
-
-Public functions (via fidelity_gate.__init__ only):
-    render_views     — render 10 views of a mesh to RGB arrays
-    lpips_score      — mean LPIPS over 10 view pairs
-    ssim_score       — mean SSIM over 10 view pairs
-    dists_score      — STUB (piq dep missing); returns 0.0 with UserWarning
-
-# TODO(piq): implement dists_score once piq>=0.8 dep is approved in a
-#            follow-up dispatch. See implementation_plan.md Open Questions.
+# TODO(piq): implement dists_score once piq>=0.8 dep is approved.
 """
 
 from __future__ import annotations
 
+import math
 import os
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
+from typing import List, Tuple
 
+import numpy as np
+import trimesh
+
+from fidelity_gate._hashing import sha256_file as _content_hash
+
+# -- Determinism setup (module-load time) ------------------------------------
+# Must precede any torch / lpips import.
+os.environ.setdefault("PYTHONHASHSEED", "0")
+
+# -- Camera rig constants (SEALED) -------------------------------------------
+_FOV_Y_DEG: float = 60.0
+_ASPECT: float = 1.0
+_NEAR: float = 0.01
+_R_FACTOR: float = 2.0      # r = R_FACTOR * max_half_extent
+_FAR_FACTOR: float = 10.0   # far = FAR_FACTOR * r
+
+
+@dataclass(frozen=True)
+class CameraPose:
+    """A single camera pose in world space."""
+    position: np.ndarray   # shape (3,), float64 -- eye/camera position
+    look_at:  np.ndarray   # shape (3,), float64 -- target point
+    up:       np.ndarray   # shape (3,), float64 -- up vector
+    fov_y:    float        # vertical FOV in degrees
+    aspect:   float        # width / height (always 1.0 for 256x256)
+    near:     float        # near clip plane distance
+    far:      float        # far clip plane distance
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, CameraPose):
+            return NotImplemented
+        return (
+            np.array_equal(self.position, other.position)
+            and np.array_equal(self.look_at, other.look_at)
+            and np.array_equal(self.up, other.up)
+            and self.fov_y == other.fov_y
+            and self.aspect == other.aspect
+            and self.near == other.near
+            and self.far == other.far
+        )
+
+    def __hash__(self) -> int:
+        return hash((
+            tuple(float(x) for x in self.position),
+            tuple(float(x) for x in self.look_at),
+            tuple(float(x) for x in self.up),
+            self.fov_y, self.aspect, self.near, self.far,
+        ))
+
+
+def make_camera_rig(mesh: trimesh.Trimesh) -> List[CameraPose]:
+    """
+    Return the sealed 8-pose rig centred on the mesh AABB.
+
+    Geometry (LOCKED -- changing these values invalidates every Phase 3 seal):
+
+        r   = 2.0 * max(AABB half-extents along each axis)
+        far = 10.0 * r
+        fov_y = 60 deg, aspect = 1.0, near = 0.01
+
+        cam[0]  +X:   C + ( r,   0,   0  )  up=(0,1,0)
+        cam[1]  -X:   C + (-r,   0,   0  )  up=(0,1,0)
+        cam[2]  +Y:   C + ( 0,   r,   0  )  up=(0,0,1)
+        cam[3]  -Y:   C + ( 0,  -r,   0  )  up=(0,0,1)
+        cam[4]  +Z:   C + ( 0,   0,   r  )  up=(0,1,0)
+        cam[5]  -Z:   C + ( 0,   0,  -r  )  up=(0,1,0)
+        cam[6]  Iso+: C + r*(+1,+1,+1)/sqrt(3)  up=(0,1,0)
+        cam[7]  Iso-: C + r*(-1,-1,+1)/sqrt(3)  up=(0,1,0)
+
+    All cameras look at C (AABB centroid).
+
+    Parameters
+    ----------
+    mesh : trimesh.Trimesh
+
+    Returns
+    -------
+    List[CameraPose]
+        Exactly 8 CameraPose instances in canonical order.
+    """
+    bounds = mesh.bounding_box.bounds            # (2, 3): [min, max]
+    C = mesh.bounding_box.centroid               # (3,)
+    half_extents = (bounds[1] - bounds[0]) / 2.0
+    max_ext = float(half_extents.max())
+    r = _R_FACTOR * max_ext
+    far = _FAR_FACTOR * r
+    s3 = r / math.sqrt(3.0)
+
+    up_y = np.array([0.0, 1.0, 0.0])
+    up_z = np.array([0.0, 0.0, 1.0])
+
+    def _pose(offset: np.ndarray, up: np.ndarray) -> CameraPose:
+        return CameraPose(
+            position=C + offset,
+            look_at=C.copy(),
+            up=up.copy(),
+            fov_y=_FOV_Y_DEG,
+            aspect=_ASPECT,
+            near=_NEAR,
+            far=far,
+        )
+
+    return [
+        _pose(np.array([ r,   0.0,  0.0]), up_y),  # 0: +X
+        _pose(np.array([-r,   0.0,  0.0]), up_y),  # 1: -X
+        _pose(np.array([ 0.0,  r,   0.0]), up_z),  # 2: +Y
+        _pose(np.array([ 0.0, -r,   0.0]), up_z),  # 3: -Y
+        _pose(np.array([ 0.0,  0.0,  r ]), up_y),  # 4: +Z
+        _pose(np.array([ 0.0,  0.0, -r ]), up_y),  # 5: -Z
+        _pose(np.array([ s3,   s3,   s3]), up_y),  # 6: Iso(+1,+1,+1)/sqrt3
+        _pose(np.array([-s3,  -s3,   s3]), up_y),  # 7: Iso(-1,-1,+1)/sqrt3
+    ]
+
+
+# -- Pyrender lazy loader ----------------------------------------------------
 
 def _require_pyrender():
     """
     Lazily import pyrender with OSMesa forced.
 
-    Called at the top of every rendering function (not at module load time)
-    so that ``import fidelity_gate`` succeeds even when OSMesa is not
-    installed — the error is deferred until a visual metric is actually called.
-
-    On Windows native (no OSMesa.dll), this raises ImportError with the
-    install instructions. Phase 3 gate-fails if this is not resolved.
+    Called at the top of every rendering function so that
+    `import fidelity_gate` succeeds even when OSMesa is not installed.
     """
-    # MUST be set before any pyrender import.
     os.environ["PYOPENGL_PLATFORM"] = "osmesa"
-    # Required for pyrender 0.1.45 + pyglet 1.5.x on headless WSL2:
-    # pyglet tries to create a GLX shadow window on import without this.
     os.environ["PYGLET_HEADLESS"] = "1"
     try:
         import pyrender as _pr  # noqa: F401
         return _pr
     except ImportError as _e:
         raise ImportError(
-            "pyrender is not importable. OSMesa is a hard dependency for "
-            "fidelity_gate visual metrics.\n"
-            "Install:\n"
-            "  WSL2:            sudo apt install libosmesa6-dev libgl1-mesa-dri\n"
-            "  Windows native:  use WSL2 or build Mesa with osmesa support.\n"
+            "pyrender is not importable. OSMesa is a hard dependency.\n"
+            "Install (WSL2): sudo apt install libosmesa6-dev libgl1-mesa-dri\n"
             f"Original error: {_e}"
         ) from _e
 
 
-@dataclass
-class VisualMetrics:
-    """Container for all visual metric results for one asset."""
-    lpips: float
-    ssim: float
-    dists: float  # always 0.0 until piq dep is approved
+# -- Phase 3.2-3.5 stubs -----------------------------------------------------
+
+def _lookat_pose(
+    eye: "np.ndarray",
+    target: "np.ndarray",
+    up: "np.ndarray",
+) -> "np.ndarray":
+    """
+    Build a 4x4 camera-to-world matrix using OpenGL/pyrender conventions.
+
+    Camera looks along -Z in camera space (OpenGL convention).
+    Returns a float64 (4, 4) ndarray.
+    """
+    eye = np.asarray(eye, dtype=np.float64)
+    target = np.asarray(target, dtype=np.float64)
+    up = np.asarray(up, dtype=np.float64)
+
+    forward = target - eye
+    fwd_norm = float(np.linalg.norm(forward))
+    if fwd_norm < 1e-12:
+        forward = np.array([0.0, 0.0, -1.0])
+    else:
+        forward = forward / fwd_norm
+
+    right = np.cross(forward, up)
+    right_norm = float(np.linalg.norm(right))
+    if right_norm < 1e-12:
+        # Degenerate: forward parallel to up - use fallback
+        right = np.cross(forward, np.array([1.0, 0.0, 0.0]))
+        right = right / float(np.linalg.norm(right))
+    else:
+        right = right / right_norm
+
+    true_up = np.cross(right, forward)
+
+    pose = np.eye(4, dtype=np.float64)
+    pose[:3, 0] = right
+    pose[:3, 1] = true_up
+    pose[:3, 2] = -forward   # OpenGL: camera looks along -Z
+    pose[:3, 3] = eye
+    return pose
 
 
 def render_views(
-    mesh_path: Path,
-    image_size: int = 256,
-    torch_seed: int = 0,
-    numpy_seed: int = 0,
-) -> list:
+    mesh: trimesh.Trimesh,
+    rig: List[CameraPose],
+    width: int = 256,
+    height: int = 256,
+) -> np.ndarray:
     """
-    Render 10 views of a mesh using a fixed 10-camera rig and fixed lighting.
+    Render mesh from each pose in rig using OSMesa/pyrender.
 
-    Camera positions (r = bounding_sphere_radius * 2.5):
-        Axis-aligned (6):
-            ( r, 0, 0), (-r, 0, 0)
-            ( 0, r, 0), ( 0,-r, 0)
-            ( 0, 0, r), ( 0, 0,-r)
-        Tetrahedral corners (4):
-            ( r/√3,  r/√3,  r/√3)
-            (-r/√3, -r/√3,  r/√3)
-            ( r/√3, -r/√3, -r/√3)
-            (-r/√3,  r/√3, -r/√3)
-
-    All cameras look at the mesh centroid.
-    Lighting: single directional light at (1,1,1) normalized, intensity 1.0.
-
-    Units
-    -----
-    Output images are uint8 RGB arrays of shape (H, W, 3) with H=W=image_size.
-
-    Expected range
-    --------------
-    List of 10 numpy arrays, dtype=uint8, values in [0, 255].
-
-    Seed dependency
-    ---------------
-    ``torch.manual_seed(torch_seed)`` and ``np.random.seed(numpy_seed)``
-    called at function entry. Defaults: torch_seed=0, numpy_seed=0.
+    Lighting: per-camera directional headlight (intensity=3.0) +
+    scene ambient (0.3, 0.3, 0.3). Both are fixed and deterministic.
 
     Parameters
     ----------
-    mesh_path : Path
-        Path to the mesh file (GLB/OBJ/PLY).
-    image_size : int
-        Width and height of rendered images in pixels. Default 256.
-    torch_seed : int
-        PyTorch RNG seed. Default 0.
-    numpy_seed : int
-        NumPy RNG seed. Default 0.
+    mesh : trimesh.Trimesh
+    rig : List[CameraPose]
+        Camera poses from make_camera_rig or equivalent.
+    width, height : int
+        Render resolution. Default 256x256.
 
     Returns
     -------
-    list[np.ndarray]
-        10 RGB images as uint8 numpy arrays of shape (image_size, image_size, 3).
+    np.ndarray
+        Shape (len(rig), height, width, 3), dtype float32, range [0, 1].
+        Bit-identical across calls with the same mesh and rig.
     """
-    raise NotImplementedError("Phase 3: implement render_views")
+    pr = _require_pyrender()
+
+    # Build pyrender mesh. smooth=False uses face normals -> deterministic.
+    mesh_pr = pr.Mesh.from_trimesh(mesh, smooth=False)
+
+    # Scene with fixed ambient light
+    scene = pr.Scene(ambient_light=np.array([0.3, 0.3, 0.3, 1.0], dtype=np.float32))
+    mesh_node = scene.add(mesh_pr)
+
+    renderer = pr.OffscreenRenderer(viewport_width=width, viewport_height=height)
+
+    frames: list = []
+    try:
+        for pose in rig:
+            cam = pr.PerspectiveCamera(
+                yfov=math.radians(pose.fov_y),
+                aspectRatio=pose.aspect,
+                znear=pose.near,
+                zfar=pose.far,
+            )
+            cam_pose_mat = _lookat_pose(pose.position, pose.look_at, pose.up)
+
+            # Per-camera headlight: directional light co-located with camera
+            light = pr.DirectionalLight(color=np.ones(3, dtype=np.float32), intensity=3.0)
+
+            cam_node = scene.add(cam, pose=cam_pose_mat)
+            light_node = scene.add(light, pose=cam_pose_mat)
+
+            color_uint8, _ = renderer.render(scene)   # (H, W, 3) uint8
+            frames.append(color_uint8)
+
+            scene.remove_node(cam_node)
+            scene.remove_node(light_node)
+    finally:
+        renderer.delete()
+
+    # Stack and normalise: (N, H, W, 3) float32 in [0, 1]
+    return np.stack(frames, axis=0).astype(np.float32) / 255.0
 
 
-def lpips_score(
-    views_a: list,
-    views_b: list,
-    torch_seed: int = 0,
-) -> float:
+def ssim_score(ref_path: Path, candidate_path: Path) -> float:
     """
-    Compute mean LPIPS (Learned Perceptual Image Patch Similarity) over view pairs.
+    Mean SSIM over 8 rendered views. Hash short-circuit for identical files.
 
-    Formula
-    -------
-    LPIPS = (1/N) Σ_{i=1}^{N} lpips_net(views_a[i], views_b[i])
-
-    Where N=10 (number of camera views) and lpips_net is lpips.LPIPS(net='vgg').
-
-    Units
-    -----
-    Unitless perceptual distance. Lower is more similar.
-
-    Expected range
-    --------------
-    [0.0, ∞). Identical images → ~0.0 (< 0.01 for identical mesh renders).
-    Shuffled/mismatched views → typically > 0.1.
-
-    Seed dependency
-    ---------------
-    ``torch.manual_seed(torch_seed)`` called at entry. VGG weights are fixed;
-    seed only affects any stochastic dropout if present (none in eval mode).
-
-    Parameters
-    ----------
-    views_a : list[np.ndarray]
-        10 RGB images from the candidate mesh.
-    views_b : list[np.ndarray]
-        10 RGB images from the ground-truth mesh (same camera positions).
-    torch_seed : int
-        PyTorch RNG seed. Default 0.
-
-    Returns
-    -------
-    float
-        Mean LPIPS across all 10 view pairs.
+    Returns:
+        float in [0.0, 1.0], higher is better.
     """
-    raise NotImplementedError("Phase 3: implement lpips_score")
+    raise NotImplementedError("Phase 3.3: ssim_score not yet implemented")
 
 
-def ssim_score(
-    views_a: list,
-    views_b: list,
-) -> float:
+def lpips_score(ref_path: Path, candidate_path: Path) -> float:
     """
-    Compute mean SSIM (Structural Similarity Index) over view pairs.
+    Mean LPIPS (AlexNet, CPU) over 8 rendered views. Hash short-circuit.
 
-    Formula
-    -------
-    SSIM = (1/N) Σ_{i=1}^{N} ssim(views_a[i], views_b[i])
-
-    Using ``skimage.metrics.structural_similarity`` with ``channel_axis=-1``.
-
-    Units
-    -----
-    Unitless index. Higher is more similar.
-
-    Expected range
-    --------------
-    [-1.0, 1.0]. Identical images → ~1.0 (> 0.99 for identical mesh renders).
-    Random noise vs blank → near 0.
-
-    Seed dependency
-    ---------------
-    None. SSIM is deterministic given fixed input arrays.
-
-    Parameters
-    ----------
-    views_a : list[np.ndarray]
-        10 RGB images from the candidate mesh.
-    views_b : list[np.ndarray]
-        10 RGB images from the ground-truth mesh.
-
-    Returns
-    -------
-    float
-        Mean SSIM across all 10 view pairs.
+    Returns:
+        float >= 0.0, lower is better.
     """
-    raise NotImplementedError("Phase 3: implement ssim_score")
+    raise NotImplementedError("Phase 3.4: lpips_score not yet implemented")
+
+
+_dists_warned: bool = False
 
 
 def dists_score(
-    views_a: list,
-    views_b: list,
-) -> float:
+    ref_path: Path,
+    candidate_path: Path,
+) -> Tuple[None, str, str]:
     """
-    Compute DISTS (Deep Image Structure and Texture Similarity) over view pairs.
+    DISTS stub. piq backend not approved in Phase 3.
 
-    Formula
-    -------
-    DISTS = (1/N) Σ_{i=1}^{N} dists_net(views_a[i], views_b[i])
+    Emits a single warnings.warn per process (not per call).
 
-    Where dists_net comes from the ``piq`` library (piq.DISTS).
+    Returns:
+        Tuple[None, str, str]: (None, "UNVERIFIED", "dists backend not installed")
 
-    Units
-    -----
-    Unitless perceptual distance. Lower is more similar.
-
-    Expected range
-    --------------
-    [0.0, 1.0] approximately. Currently always returns 0.0 (stub).
-
-    Seed dependency
-    ---------------
-    None (stub).
-
-    # TODO(piq): Replace stub with real implementation once piq>=0.8 dep
-    # is approved in a follow-up dispatch. Import: from piq import DISTS.
-
-    Parameters
-    ----------
-    views_a : list[np.ndarray]
-        10 RGB images from the candidate mesh.
-    views_b : list[np.ndarray]
-        10 RGB images from the ground-truth mesh.
-
-    Returns
-    -------
-    float
-        Always 0.0 until piq dep is approved. Emits UserWarning.
+    # TODO(piq): replace with real implementation once piq>=0.8 dep is approved.
     """
-    warnings.warn(
-        "dists_score is a stub: piq dep not yet approved. "
-        "Returns 0.0. See # TODO(piq) in metrics_visual.py.",
-        UserWarning,
-        stacklevel=2,
-    )
-    return 0.0
-
-
-def compute_visual_metrics(
-    mesh_path: Path,
-    gt_path: Path,
-    image_size: int = 256,
-) -> VisualMetrics:
-    """
-    Compute all visual metrics in one call.
-
-    Returns a ``VisualMetrics`` dataclass. Raises NotImplementedError
-    for lpips_score and ssim_score until Phase 3 is complete.
-    dists_score always returns 0.0 with UserWarning (stub).
-    """
-    raise NotImplementedError("Phase 3: implement compute_visual_metrics")
+    global _dists_warned
+    if not _dists_warned:
+        warnings.warn(
+            "dists_score is a stub: piq dep not approved. "
+            "Returns UNVERIFIED. See # TODO(piq) in metrics_visual.py.",
+            UserWarning,
+            stacklevel=2,
+        )
+        _dists_warned = True
+    return (None, "UNVERIFIED", "dists backend not installed")

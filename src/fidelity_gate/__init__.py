@@ -22,7 +22,8 @@ from fidelity_gate.metrics_geometry import (
     normal_consistency,
 )
 from fidelity_gate.metrics_visual import (
-    VisualMetrics,
+    CameraPose,
+    make_camera_rig,
     render_views,
     lpips_score,
     ssim_score,
@@ -134,7 +135,8 @@ __all__: list[str] = [
     "is_manifold",
     "normal_consistency",
     # Visual metrics
-    "VisualMetrics",
+    "CameraPose",
+    "make_camera_rig",
     "render_views",
     "lpips_score",
     "ssim_score",
