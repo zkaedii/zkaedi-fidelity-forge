@@ -52,8 +52,10 @@ from fidelity_gate.canary import (
     verify_seal,
 )
 from fidelity_gate.registry import (
-    AuditRegistry,
-    write_record,
+    RegistryEntry,
+    append_entry,
+    verify_registry,
+    replay_registry,
 )
 from fidelity_gate.cli import main
 
@@ -159,8 +161,10 @@ __all__: list[str] = [
     "seal_verdict",
     "verify_seal",
     # Registry
-    "AuditRegistry",
-    "write_record",
+    "RegistryEntry",
+    "append_entry",
+    "verify_registry",
+    "replay_registry",
     # CLI
     "main",
     # Preflight
