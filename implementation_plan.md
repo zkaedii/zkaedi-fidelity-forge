@@ -1,101 +1,99 @@
-# fidelity_gate — Phase 3: Visual Metrics
+# fidelity_gate — Phase 4: Topology Metrics
 
-## Objective
-Implement visual fidelity metrics using rendered views of 3D assets. This phase establishes a 8-camera rig, deterministic headless rendering via OSMesa, and perceptual similarity scoring (SSIM, LPIPS).
+## Background
 
-## Phase 3.0: Plan
+Implement four public functions in `src/fidelity_gate/metrics_topology.py`:
+- `quad_ratio(path: Path) -> float`
+- `edge_flow_regularity(path: Path) -> float`
+- `non_manifold_edge_count(path: Path) -> int`
+- `tri_quad_mix(path: Path) -> Tuple[float, float]`
 
-### Public Functions (src/fidelity_gate/metrics_visual.py)
-```python
-def make_camera_rig(mesh: trimesh.Trimesh) -> List[CameraPose]: ...
-def render_views(mesh: trimesh.Trimesh, rig: List[CameraPose]) -> np.ndarray: ...
-def ssim_score(ref_path: Path, candidate_path: Path) -> float: ...
-def lpips_score(ref_path: Path, candidate_path: Path) -> float: ...
-def dists_score(ref_path: Path, candidate_path: Path) -> Tuple[None, str, str]: ...
-```
+Phase 4 relies purely on algorithmic properties of the mesh geometry graph. There are no torch/neural network dependencies, and no rendering required. Pure `trimesh` and `numpy`.
 
-### Camera Rig Geometry (8 Views)
-The rig is centered at the mesh AABB centroid.
-`r = 2.0 * max_extent` where `max_extent` is the largest half-dimension of the AABB.
+## Pre-Resolved Methodology
 
-| Index | Type | Position | Up Vector |
-|-------|------|----------|-----------|
-| 0 | +X | (r, 0, 0) + C | (0, 1, 0) |
-| 1 | -X | (-r, 0, 0) + C | (0, 1, 0) |
-| 2 | +Y | (0, r, 0) + C | (0, 0, 1) |
-| 3 | -Y | (0, -r, 0) + C | (0, 0, 1) |
-| 4 | +Z | (0, 0, r) + C | (0, 1, 0) |
-| 5 | -Z | (0, 0, -r) + C | (0, 1, 0) |
-| 6 | Iso 1| r·(1, 1, 1)/√3 + C | (0, 1, 0) |
-| 7 | Iso 2| r·(-1, -1, 1)/√3 + C | (0, 1, 0) |
-*C = AABB Centroid*
+1. **Seal-table architecture**: Unlike Phase 2/3 (which used identical/resaved/deformed rows for a single fixture), Phase 4 uses a per-fixture × per-metric grid. This prevents trivial row collapse for topology metrics (e.g., all sphere fixtures are 100% triangles).
 
-**Intrinsics**:
-- Vertical FOV: 60°
-- Aspect Ratio: 1:1
-- Resolution: 256 × 256
-- Near: 0.01
-- Far: 10 * r
+2. **Quad detection**: Trimesh always triangulates upon load. To recover quad fractions, we must parse the source file:
+    - `.obj`: Direct file read. Count `f` lines with 3 vs 4 vertices. Faces with >4 vertices (ngons) fold into the triangle bucket.
+    - `.glb` (and others): GLTF does not natively store quads. Automatically returns `0.0` or `(1.0, 0.0)`.
 
-### Determinism Strategy
-LPIPS and Torch operations introduce non-determinism. We lock them down at module load:
-- `torch.use_deterministic_algorithms(True)`
-- `torch.manual_seed(0)`
-- `os.environ["PYTHONHASHSEED"] = "0"`
-- `torch.set_num_threads(1)` (Force single-thread for bit-exactness on CPU)
-- `AlexNet` weights (pinned via `lpips` package version)
-- `PYGLET_HEADLESS=1` and `PYOPENGL_PLATFORM=osmesa` (Landed in Phase 2)
+3. **edge_flow_regularity**: Measures standard deviation of edge lengths normalized by mean:
+    - `regularity = 1.0 - (std(edge_lengths) / mean(edge_lengths))`, clamped to `[0.0, 1.0]`.
 
-### Seal Table Format
-The gate is passed when `tests/seal_visual.py` produces the following pattern:
-
-| Test Case | SSIM (↑) | LPIPS (↓) | DISTS |
-|-----------|----------|-----------|-------|
-| **identical** (hash) | 1.00000000 | 0.00000000 | UNVERIFIED |
-| **resaved** (indep) | > 0.90 | < 0.05 | UNVERIFIED |
-| **deformed** (indep) | < SSIM(resaved) | > LPIPS(resaved) | UNVERIFIED |
-
-*Note: Due to rotational symmetry of the sphere fixtures, the margin may be tight.*
+4. **non_manifold_edge_count**: Uses Trimesh's `mesh.edges_sorted`. Boundary edges (shared by 1 face) and non-manifold edges (shared by >2 faces) are both considered non-manifold for Euclidean consistency. Count is `np.sum(counts != 2)`.
 
 ## Proposed Changes
 
-### [Component] src/fidelity_gate/
+### `src/fidelity_gate/metrics_topology.py`
+Implement the four public functions using the pre-resolved logic.
 
-#### [MODIFY] [metrics_visual.py](file:///home/zkaedi/zkaedi-fidelity-forge/src/fidelity_gate/metrics_visual.py)
-- Implement `CameraPose` dataclass.
-- Implement `make_camera_rig`.
-- Implement `render_views` using `pyrender.OffscreenRenderer` (OSMesa).
-- Implement `ssim_score` using `skimage.metrics.structural_similarity`.
-- Implement `lpips_score` using `lpips.LPIPS(model='net-lin', net='alex')`.
-- Implement `dists_score` as a stub returning `(None, "UNVERIFIED", "dists backend not installed")`.
-- Add `_content_hash` short-circuits.
+### `src/fidelity_gate/__init__.py`
+Export the four new public functions in `__all__`.
 
-#### [MODIFY] [__init__.py](file:///home/zkaedi/zkaedi-fidelity-forge/src/fidelity_gate/__init__.py)
-- Re-export the 5 new functions.
-- Ensure `PYGLET_HEADLESS` is set before imports.
+### `tests/test_metrics_topology.py`
+Implement a 13-test suite covering:
+- `quad_ratio` across formats.
+- `edge_flow_regularity` value ranges and fixture orderings.
+- `non_manifold_edge_count` values for sphere and non-manifold fixtures.
+- `tri_quad_mix` properties (sum to 1.0, pure cases).
+- Determinism.
 
-### [Component] tests/
+### `tests/seal_topology.py`
+Create the script to generate the Phase 4 seal table per the specified per-fixture grid.
 
-#### [NEW] [test_metrics_visual.py](file:///home/zkaedi/zkaedi-fidelity-forge/tests/test_metrics_visual.py)
-- Unit tests for rig creation.
-- Unit tests for rendering (shape, range).
-- Identity tests (hash short-circuit).
-- Determinism tests (two calls = same result).
-
-#### [NEW] [seal_visual.py](file:///home/zkaedi/zkaedi-fidelity-forge/tests/seal_visual.py)
-- Script to generate the 3-row seal table.
-
-#### [MODIFY] [conftest.py](file:///home/zkaedi/zkaedi-fidelity-forge/tests/conftest.py)
-- Ensure all fixtures are available for visual tests.
+### `docs/phase5_fixture_spec.md` (BONUS)
+Write the 200-400 line design doc specifying the fixture upgrades needed for Phase 5 (to resolve the sphere symmetry collapse observed in Phase 3), recommending one of three candidate paths.
 
 ## Verification Plan
 
 ### Automated Tests
-1. `pytest tests/test_metrics_geometry.py -v` (Regression check)
-2. `pytest tests/test_metrics_visual.py -v` (New tests)
-3. `python tests/seal_visual.py` (Generate table)
-4. Compare `seal_visual.py` runs for bit-exactness.
+- Run `pytest tests/test_metrics_geometry.py tests/test_metrics_visual.py -v` (Must stay 25/25).
+- Run `pytest tests/test_metrics_topology.py -v` (13+ tests).
 
 ### Manual Verification
-- Visual check of rendered frames (optional, if we want to debug).
-- Confirming the seal table margins are logical.
+- Execute `seal_topology.py` twice to confirm bit-identical output determinism.
+- Review `phase5_fixture_spec.md` for logic and thoroughness.
+
+## Open Questions
+None. The user has pre-resolved all edge-cases and fixture gaps (all 3 fixtures exist).
+
+## Phase 4 Forensic Findings (recorded during execution)
+
+### Phase 4.1 — quad_ratio
+- `quad_mesh.obj` contains non-UTF-8 bytes in its header comment
+  (Windows-1252 encoded "2×2 quad grid"). Implementation uses
+  `errors='ignore'` on `open()`. Phase 5 fixture corpus should
+  standardize on UTF-8 encoding throughout.
+- Fixture is 9 verts / 4 quad faces in source / 8 tris after triangulation.
+
+### Phase 4.2 — edge_flow_regularity
+- Metric operates on **post-triangulation** edge geometry, not source-file
+  face connectivity. For a 2×2 quad grid, trimesh introduces √2 diagonal
+  edges that pull regularity from a hypothetical 1.0 down to ~0.83.
+  This is the correct semantic — the metric measures the actual mesh as
+  rendered, not modeler intent.
+- Empirical seal values:
+  - sphere_reference.glb: 0.934998
+  - sphere_deformed.glb:  0.638959 (32% drop, cross-validates with SSIM)
+  - quad_mesh.obj:        0.837471 (post-triangulation)
+  - tri_mesh.glb:         0.935488
+
+### Phase 4.3 — non_manifold_edge_count
+- `nonmanifold.glb` is a minimal T-junction — 6 verts, 8 faces, exactly
+  1 edge with face-incidence != 2. Cleaner than the 5-vert/3-face spec
+  in the original dispatch; better representative of real-world
+  non-manifold bugs.
+- `quad_mesh.obj` (open 2×2 grid) returns 8 — the 8 perimeter boundary
+  edges. Confirms the metric counts boundaries (count==1) alongside
+  true non-manifold edges (count>2), as specified.
+- All closed manifold fixtures (sphere_*, tri_mesh.glb) return 0.
+
+### Phase 4.4 — tri_quad_mix
+*To be filled after execution.*
+
+### Phase 4.5 — Seal Table
+*To be filled after execution.*
+
+### Phase 4.6 — Test Suite
+*To be filled after execution.*

@@ -5,14 +5,9 @@ Topology metrics assess the structural quality of a mesh independent of its
 shape fidelity. The critical invariant: ``non_manifold_edge_count() == 0``
 is a necessary (not sufficient) condition for a PASS verdict.
 
-GLB triangulation note: most DCC tools export GLB with pre-triangulated
-geometry. ``quad_ratio()`` will return 0.0 for any fully-triangulated GLB.
-For quad detection, supply OBJ or PLY files with raw polygon data.
-This limitation is documented here and in Known Limitations v0.1.
-
 Public functions (via fidelity_gate.__init__ only):
     quad_ratio            — fraction of faces that are quads
-    edge_flow_regularity  — valence histogram entropy → regularity scalar
+    edge_flow_regularity  — standard deviation of edge lengths normalized by mean
     non_manifold_edge_count — count of edges shared by != 2 faces
     tri_quad_mix          — raw polygon-count breakdown
 """
@@ -21,7 +16,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-
+from typing import Tuple
+import trimesh
+import numpy as np
 
 @dataclass
 class TopologyMetrics:
@@ -32,168 +29,103 @@ class TopologyMetrics:
     tri_quad_mix: dict[str, int] = field(default_factory=dict)
 
 
-def quad_ratio(mesh_path: Path) -> float:
+def quad_ratio(path: Path) -> float:
     """
-    Compute the fraction of faces that are quads (4-sided polygons).
-
-    Formula
-    -------
-    quad_ratio = |{f ∈ F : |vertices(f)| == 4}| / |F|
+    Compute the fraction of faces that are quads (4-sided polygons) from the source file.
 
     GLB note: GLB files store pre-triangulated geometry. For meshes loaded
-    from GLB, this will always return 0.0 regardless of the original quad
-    topology. Use OBJ or PLY for accurate quad detection.
-
-    Units
-    -----
-    Unitless ratio.
-
-    Expected range
-    --------------
-    [0.0, 1.0]. Pure quad mesh → 1.0. Pure tri mesh → 0.0.
-
-    Seed dependency
-    ---------------
-    None.
+    from GLB, this will always return 0.0.
 
     Parameters
     ----------
-    mesh_path : Path
-        Path to the mesh file. OBJ/PLY recommended for quad detection.
+    path : Path
+        Path to the mesh file. OBJ recommended for quad detection.
 
     Returns
     -------
     float
         Fraction of faces that are quads.
     """
-    raise NotImplementedError("Phase 4: implement quad_ratio")
+    ext = path.suffix.lower()
+    if ext == ".glb":
+        return 0.0
+    if ext != ".obj":
+        raise ValueError(f"quad detection not supported for {ext}; use .obj for quad-bearing fixtures")
+    
+    tri_count = 0
+    quad_count = 0
+    with open(path, errors='ignore') as f:
+        for line in f:
+            if line.startswith("f "):
+                vert_refs = line.strip().split()[1:]
+                if len(vert_refs) == 3:
+                    tri_count += 1
+                elif len(vert_refs) == 4:
+                    quad_count += 1
+                # ngons (>4) folded into tris bucket
+                else:
+                    tri_count += 1
+    total = tri_count + quad_count
+    return quad_count / total if total > 0 else 0.0
 
 
-def edge_flow_regularity(mesh_path: Path) -> float:
+def edge_flow_regularity(path: Path) -> float:
     """
-    Compute a regularity scalar derived from the vertex valence histogram.
+    Measure the standard deviation of edge lengths across the mesh,
+    normalized by mean edge length:
+        regularity = 1.0 - (std(edge_lengths) / mean(edge_lengths))
+    clamped to [0.0, 1.0]
 
-    Formula
-    -------
-    valence(v) = number of edges incident on vertex v
-    p(k) = fraction of vertices with valence k
-    H = -Σ_k p(k) · log(p(k))           (Shannon entropy of valence dist)
-    regularity = 1 / (1 + H)             → maps to [0, 1]
-
-    A perfectly regular mesh (all vertices with same valence, e.g. a grid)
-    has H=0 → regularity=1.0. An irregular mesh has high H → regularity→0.
-
-    Units
-    -----
-    Unitless scalar.
-
-    Expected range
-    --------------
-    (0.0, 1.0]. Regular grid → 1.0. Highly irregular → near 0.
-
-    Seed dependency
-    ---------------
-    None.
-
-    Parameters
-    ----------
-    mesh_path : Path
-        Path to the mesh file.
-
-    Returns
-    -------
-    float
-        Regularity scalar in (0, 1].
+    Note: This measures post-triangulation edge geometry. Triangulating a quad
+    mesh introduces diagonal edges, pulling regularity below 1.0 (e.g., ~0.83
+    for an ideal grid).
     """
-    raise NotImplementedError("Phase 4: implement edge_flow_regularity")
+    mesh = trimesh.load(path, force='mesh')
+    lengths = mesh.edges_unique_length
+    if len(lengths) == 0:
+        return 0.0
+    mean_len = float(np.mean(lengths))
+    if mean_len == 0.0:
+        return 0.0
+    std_len = float(np.std(lengths))
+    regularity = 1.0 - (std_len / mean_len)
+    return max(0.0, min(1.0, regularity))
 
 
-def non_manifold_edge_count(mesh_path: Path) -> int:
+def non_manifold_edge_count(path: Path) -> int:
+    """Count edges shared by != 2 faces (including boundary edges)."""
+    mesh = trimesh.load(path, force="mesh")
+    edges = mesh.edges_sorted
+    unique, counts = np.unique(edges, axis=0, return_counts=True)
+    return int(np.sum(counts != 2))
+
+
+def tri_quad_mix(path: Path) -> Tuple[float, float]:
     """
-    Count the number of non-manifold edges in the mesh.
-
-    Formula
-    -------
-    A non-manifold edge is shared by != 2 faces (either 1 = boundary, or
-    >= 3 = non-manifold in the traditional sense). Uses
-    ``trimesh.graph.is_edge_manifold`` internally.
-
-    non_manifold_edges = Σ_{e ∈ E} [not is_manifold(e)]
-
-    Gate invariant: this value MUST be 0 for a PASS verdict.
-
-    Units
-    -----
-    Integer count.
-
-    Expected range
-    --------------
-    [0, ∞). Watertight manifold mesh → 0. Two tetrahedra sharing one edge → >= 1.
-
-    Seed dependency
-    ---------------
-    None.
-
-    Parameters
-    ----------
-    mesh_path : Path
-        Path to the mesh file.
-
-    Returns
-    -------
-    int
-        Number of non-manifold edges. Must be 0 to contribute to PASS.
+    Count raw polygon types before triangulation, folding ngons into tris.
+    Returns (tri_fraction, quad_fraction) summing to 1.0.
+    GLB files always return (1.0, 0.0).
     """
-    raise NotImplementedError("Phase 4: implement non_manifold_edge_count")
-
-
-def tri_quad_mix(mesh_path: Path) -> dict[str, int]:
-    """
-    Count raw polygon types before triangulation.
-
-    Formula
-    -------
-    Iterates raw face data (pre-triangulation if available):
-      tri   = count of 3-sided faces
-      quad  = count of 4-sided faces
-      other = count of faces with 5+ sides (n-gons)
-
-    Returns
-    -------
-    dict with keys ``"tri"``, ``"quad"``, ``"other"``.
-
-    GLB note: always ``{"tri": N, "quad": 0, "other": 0}`` for GLB files.
-
-    Units
-    -----
-    Integer counts.
-
-    Expected range
-    --------------
-    All values >= 0. Sum equals total face count.
-
-    Seed dependency
-    ---------------
-    None.
-
-    Parameters
-    ----------
-    mesh_path : Path
-        Path to the mesh file.
-
-    Returns
-    -------
-    dict[str, int]
-        ``{"tri": int, "quad": int, "other": int}``
-    """
-    raise NotImplementedError("Phase 4: implement tri_quad_mix")
-
+    ext = path.suffix.lower()
+    if ext == ".glb":
+        return (1.0, 0.0)
+    if ext != ".obj":
+        raise ValueError(f"tri_quad_mix not supported for {ext}; use .obj for quad-bearing fixtures")
+    
+    tri_count = 0
+    quad_count = 0
+    with open(path, errors='ignore') as f:
+        for line in f:
+            if line.startswith("f "):
+                vert_refs = line.strip().split()[1:]
+                if len(vert_refs) == 4:
+                    quad_count += 1
+                else:
+                    tri_count += 1
+    total = tri_count + quad_count
+    if total == 0:
+        return (1.0, 0.0)
+    return (tri_count / total, quad_count / total)
 
 def compute_topology_metrics(mesh_path: Path) -> TopologyMetrics:
-    """
-    Compute all topology metrics in one call.
-
-    Returns a ``TopologyMetrics`` dataclass. Raises NotImplementedError
-    until Phase 4 is complete.
-    """
     raise NotImplementedError("Phase 4: implement compute_topology_metrics")

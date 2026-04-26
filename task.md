@@ -49,21 +49,37 @@
 - [x] `preflight()`: PASSED (after libglu1-mesa + PYGLET_HEADLESS=1 fix)
 - [x] Windows tree archived to `D:\_stego\archive\`
 
-## Phase 3 — Visual metrics
-- [ ] `metrics_visual.py` full: 8-camera rig, render_views, lpips_score, ssim_score, dists_score (stub)
-    - [ ] Phase 3.1: `make_camera_rig` (8 views: 6 cardinal + 2 iso)
-    - [ ] Phase 3.2: `render_views` (OSMesa, deterministic)
-    - [ ] Phase 3.3: `ssim_score` (scikit-image, hash short-circuit)
-    - [ ] Phase 3.4: `lpips_score` (AlexNet/CPU, deterministic setup)
-    - [ ] Phase 3.5: `dists_score` (stub)
-    - [ ] Phase 3.6: `tests/seal_visual.py` (3-row table)
-- [ ] `tests/test_metrics_visual.py` green; LPIPS(identical) < 0.01
-- **Gate:** all tests pass
+## Phase 3 — Visual metrics — PASS ✓ (sealed at d6110aa, tag phase-3-sealed)
+- [x] `metrics_visual.py` full: 8-camera rig, render_views, lpips_score, ssim_score, dists_score (stub)
+    - [x] Phase 3.1: `make_camera_rig` (8 views: 6 cardinal + 2 iso)
+    - [x] Phase 3.2: `render_views` (OSMesa, deterministic) — render sha256 1d1f953a7a46155f
+    - [x] Phase 3.3: `ssim_score` (scikit-image, hash short-circuit) — SSIM(deformed)=0.64072858
+    - [x] Phase 3.4: `lpips_score` (AlexNet/CPU, deterministic setup) — LPIPS(deformed)=0.55072927
+    - [x] Phase 3.5: `dists_score` (stub returns UNVERIFIED tuple)
+    - [x] Phase 3.6: `tests/seal_visual.py` (3-row table)
+- [x] `tests/test_metrics_visual.py` green (14 tests); LPIPS(identical) == 0.0 exactly
+- [x] Pyopengl override 3.1.10 (lockfile-legal via [tool.uv.override-dependencies])
+- **Gate PASSED**: 25/25 tests (11 geometry + 14 visual)
+- Forensic findings:
+  - Visual 'resaved' row collapses onto 'identical' (1.0 SSIM, 0.0 LPIPS)
+    — GLB and OBJ render bit-identically. Phase 5 needs asymmetric fixture.
+  - torchvision 'pretrained' kwarg deprecation from lpips internals;
+    tagged with # TODO(lpips-deprecation)
+  - AlexNet weights cached at ~/.cache/torch/hub/checkpoints/ (244 MB);
+    cross-machine reproducibility requires SHA-256 pin (Phase 6 work)
 
-## Phase 4 — Topology metrics
-- [ ] `metrics_topology.py` full: quad_ratio, edge_flow_regularity, non_manifold_edge_count, tri_quad_mix
-- [ ] `tests/test_metrics_topology.py` green; non-manifold fixture > 0
-- **Gate:** all tests pass
+## Phase 4 — Topology metrics (in progress)
+- [x] Phase 4.0: Fixture audit (quad_mesh.obj, tri_mesh.glb, nonmanifold.glb verified present)
+- [x] Phase 4.0a: Fixture generation (skipped — all fixtures exist)
+- [x] Phase 4.1: `quad_ratio` — pure-tri = 0.0, pure-quad = 1.0 ✓
+- [x] Phase 4.2: `edge_flow_regularity` — sphere_ref=0.935, deformed=0.639 (32% drop) ✓
+- [x] Phase 4.3: `non_manifold_edge_count` — sphere=0, nonmanifold.glb=1, quad_mesh.obj=8 (boundary) ✓
+- [/] Phase 4.4: `tri_quad_mix` — in progress
+- [ ] Phase 4.5: `tests/seal_topology.py` (per-fixture × per-metric grid)
+- [ ] Phase 4.6: `tests/test_metrics_topology.py` (~13 tests)
+- [ ] Phase 4.7: BONUS — `docs/phase5_fixture_spec.md` design doc
+- [ ] Phase 4.8: Final regression — 37+ tests passing
+- Forensic findings recorded in implementation_plan.md
 
 ## Phase 5 — Composite + verdict + canary + registry
 - [ ] `composite.py` full: PRIME-weighted score, asset-class weights
