@@ -2,10 +2,7 @@ from dataclasses import dataclass
 from enum import Enum
 from types import MappingProxyType
 from fidelity_gate.composite import CompositeScore
-
-class SealedRecordError(Exception):
-    """Raised when sealed-record integrity guarantees are violated."""
-    pass
+from fidelity_gate.exceptions import SealedRecordError
 
 class VerdictStatus(Enum):
     PASS = "PASS"

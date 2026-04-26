@@ -6,8 +6,10 @@ modules (metrics_geometry, metrics_visual, etc.) are private.
 
 Downstream usage::
 
-    from fidelity_gate import evaluate, AuditRegistry, AssetClass, VerdictLabel
-    from fidelity_gate import SealedRecordError, SealedVerdict
+    from fidelity_gate import composite_score, classify, seal_verdict
+    from fidelity_gate import append_entry, verify_registry
+    from fidelity_gate import Verdict, VerdictStatus, SealedVerdict
+    from fidelity_gate import SealedRecordError
 
 Version: 0.1.0
 """
@@ -40,11 +42,11 @@ from fidelity_gate.composite import (
     CompositeScore,
     composite_score,
 )
+from fidelity_gate.exceptions import SealedRecordError
 from fidelity_gate.verdict import (
     Verdict,
     VerdictStatus,
     classify,
-    SealedRecordError,
 )
 from fidelity_gate.canary import (
     SealedVerdict,
