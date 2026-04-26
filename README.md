@@ -1,199 +1,114 @@
-# zkaedi-fidelity-forge — `fidelity_gate` (Module 1 of 6)
+# fidelity_gate
 
-Sealed-canary 3D-asset evaluation framework. Issues **PASS / FAIL / UNVERIFIED**
-verdicts with JSONL evidence trails, per-asset, never batched.
+**Tamper-evident 3D asset fidelity scoring with per-asset-class verdicts.**
 
----
+## What it does
 
-## Install
+The `fidelity_gate` module provides a rigorous evaluation boundary by comparing a candidate 3D asset against a ground-truth reference asset. It produces multi-domain fidelity scores across geometry (Chamfer, F-Score), visual presentation (SSIM, LPIPS), and topology (quad ratios, non-manifold edges, edge flow). The pipeline classifies the output as `PASS`, `FAIL`, or `UNVERIFIED` using strictly calibrated, per-asset-class thresholds. Finally, it cryptographically seals every verdict and appends it to a sequence-chained JSONL audit log, guaranteeing end-to-end tamper evidence.
 
-### Prerequisites
-
-OSMesa is a **hard dependency** for visual metrics (no soft fallback):
+## Quick start
 
 ```bash
-# WSL2 / Ubuntu
-sudo apt install libosmesa6-dev libgl1-mesa-dri
+# Install (uv required for dependency override; pip stock will fail)
+uv pip install -e .
 
-# macOS (not officially supported; use WSL2 for CI)
-# Windows native: use WSL2
+# Evaluate (JSON output)
+fidelity-gate evaluate \
+    --reference tests/fixtures/sphere_reference.glb \
+    --candidate tests/fixtures/sphere_perturbed.glb \
+    --asset-class default \
+    --output json
+
+# Evaluate with audit log
+mkdir -p runs
+fidelity-gate evaluate \
+    --reference tests/fixtures/sphere_reference.glb \
+    --candidate tests/fixtures/sphere_perturbed.glb \
+    --asset-class default \
+    --registry runs/audit.jsonl
+
+# Verify the audit log
+fidelity-gate verify \
+    --registry runs/audit.jsonl \
+    --reference-dir tests/fixtures \
+    --candidate-dir tests/fixtures
 ```
 
-### Environment setup
+## The pipeline
 
+1. **reference + candidate fixtures**
+   ↓
+2. **metrics**: chamfer, fscore, SSIM, LPIPS, quad_ratio, edge_flow, non_manifold_edges
+   ↓
+3. **CompositeScore** (PRIME-weighted across 6 asset classes)
+   ↓
+4. **Verdict** (`PASS` / `FAIL` / `UNVERIFIED`)
+   ↓
+5. **SealedVerdict** (SHA-256 of 16-field canonical bytestring)
+   ↓
+6. **RegistryEntry** (chained JSONL audit log)
+
+## Asset classes
+
+| Class | Geometry | Visual | Topology | Use case |
+|---|---|---|---|---|
+| default | 0.5 | 0.3 | 0.2 | General purpose |
+| vessel | 0.4 | 0.4 | 0.2 | Game vessels (need rendering quality) |
+| character | 0.3 | 0.3 | 0.4 | Rigging-grade topology |
+| artifact | 0.5 | 0.4 | 0.1 | Decorative items |
+| environment | 0.4 | 0.5 | 0.1 | Visual fidelity dominates |
+| creature | 0.3 | 0.3 | 0.4 | Character-grade rigging |
+
+## Threshold tables
+
+| asset_class | PASS_THR | FAIL_THR | BAND_WIDTH |
+|---|---|---|---|
+| default | 0.7044 | 0.5076 | 0.197 |
+| vessel | 0.7524 | 0.4985 | 0.254 |
+| character | 0.8055 | 0.6108 | 0.195 |
+| artifact | 0.7018 | 0.4469 | 0.255 |
+| environment | 0.7498 | 0.4377 | 0.312 |
+| creature | 0.8055 | 0.6108 | 0.195 |
+
+> **Note:** These bounds are empirically derived and structurally locked to the v0.1 sphere fixture set. Re-tuning the perturbation magnitude or deformation strength requires Phase 5.2 threshold re-derivation via explicitly re-running the underlying seal scripts.
+
+## CLI usage
+
+### Evaluate
+Evaluates a single asset pair and produces a cryptographic verdict.
 ```bash
-uv sync
-# or
-uv sync --extra dev   # includes pytest
+fidelity-gate evaluate --reference <path> --candidate <path> --asset-class <class> [--registry <path>] [--output {json|table}] [--debug]
 ```
+- **Exit codes**:
+  - `0`: SealedVerdict produced successfully (regardless of PASS/FAIL/UNVERIFIED status).
+  - `1`: Pipeline/IO error (e.g., file not found).
+  - `2`: Argument error.
 
----
-
-## Public API
-
-All downstream modules import **exclusively** from `fidelity_gate`. The
-implementation modules (`metrics_geometry`, `metrics_visual`, etc.) are private.
-
-```python
-from fidelity_gate import (
-    # Verdict issuance
-    evaluate, Verdict, VerdictLabel,
-    # Asset class enum
-    AssetClass,
-    # Composite score
-    compute_composite, CompositeScore,
-    # Geometry metrics
-    chamfer_distance, fscore, is_watertight, is_manifold, normal_consistency,
-    GeometryMetrics,
-    # Visual metrics
-    render_views, lpips_score, ssim_score, dists_score,
-    VisualMetrics,
-    # Topology metrics
-    quad_ratio, edge_flow_regularity, non_manifold_edge_count, tri_quad_mix,
-    TopologyMetrics,
-    # Canary registry
-    CanaryRegistry, seal_canary, is_sealed,
-    # Audit registry
-    AuditRegistry, write_record,
-    # Exceptions
-    SealedRecordError,
-    # CLI entry point
-    main,
-)
-```
-
-### Quick example — single-asset evaluation
-
-```python
-from pathlib import Path
-from fidelity_gate import evaluate, AssetClass, AuditRegistry
-
-registry = AuditRegistry()  # writes to runs/audit.jsonl by default
-verdict = evaluate(
-    asset_path=Path("my_model.glb"),
-    gt_path=Path("ground_truth.glb"),
-    asset_class=AssetClass.HARD_SURFACE,
-    registry=registry,
-)
-print(verdict.label)           # PASS | FAIL | UNVERIFIED
-print(verdict.composite_score) # float in [0, 1]
-```
-
-### CLI
-
+### Verify
+Reads a registry JSONL file, independently hashes the local files, validates all payload seals, and confirms the `previous_hash` chain sequence.
 ```bash
-uv run python -m fidelity_gate.cli evaluate \
-  --asset           path/to/asset.glb       \
-  --ground-truth    path/to/gt.glb          \
-  --asset-class     hard_surface            \
-  --output          runs/dryrun.jsonl       \
-  [--seal]          # check sealed-canary registry
-  [--new-evidence-token "RE-EVAL-2026-001"]
+fidelity-gate verify --registry <path> --reference-dir <path> --candidate-dir <path> [--output {json|table}] [--debug]
 ```
+- **Exit codes**:
+  - `0`: All entries verified successfully.
+  - `1`: One or more entries failed validation (seal mismatch, chain mismatch, or missing file).
+  - `2`: Argument error.
 
----
+> **STDOUT/STDERR Discipline:** Standard output receives solely the clean requested payload (`JSON` or `table`). All CLI runtime warnings, pipeline errors, and missing file states strictly pipe to `stderr`, enabling safe `jq` pipeline composition.
 
-## Invariants
+## Tamper-evidence model
 
-| Invariant | Detail |
-|-----------|--------|
-| Per-asset verdicts | Never batched. 27/30 green ≠ 30/30 green. |
-| Sealed canaries | `SealedRecordError` on re-eval of sealed PASS without token |
-| UNVERIFIED default | GT missing or stale → UNVERIFIED, never silently PASS |
-| JSONL evidence trail | Every `evaluate()` writes one record before returning |
-| Determinism | All metrics seeded; composite seeds numpy+torch internally per call |
-| Non-manifold gate | `non_manifold_edge_count == 0` required for PASS |
+The system defends against post-evaluation tampering via a robust 3-layer architecture:
+1. **Content seal**: `verify_seal` reconstructs the SHA-256 seal from a 16-field deterministic canonical bytestring, identifying any mutations directly applied to scores, thresholds, or status logic.
+2. **Sequence chain**: Each entry's `previous_hash` points exactly to the computed line-bytes (including trailing `\n`) of its immediate predecessor, mathematically preventing unauthorized deletion or reordering of the audit sequence.
+3. **Source-of-truth hash**: The verification pipeline inherently operates on Option B directory scanning, regenerating file hashes from disk dynamically at verify-time to defeat candidate/reference file-swapping.
 
----
+## Reference
 
-## Metric formulas
+- **Module structure**: `src/fidelity_gate/`
+- **Public API**: `composite_score`, `classify`, `seal_verdict`, `verify_seal`, `append_entry`, `verify_registry`, `replay_registry`, `Verdict`, `VerdictStatus`, `CompositeScore`, `SealedVerdict`, `RegistryEntry`, `SealedRecordError`, `main`
+- **Known Limitations**: [docs/known_limitations_v0_1.md](docs/known_limitations_v0_1.md)
 
-| Metric | Formula | Units | Range |
-|--------|---------|-------|-------|
-| Chamfer distance | Σ bidirectional mean-squared NN | squared mesh units | [0, ∞) |
-| F-score @ τ | 2·P·R/(P+R), P/R = fraction within τ | unitless | [0, 1] |
-| Normal consistency | Mean cosine of adjacent face normals | unitless | [-1, 1] |
-| Edge-flow regularity | 1/(1+H), H = valence histogram entropy | unitless | (0, 1] |
-| Non-manifold edges | Count of edges shared by ≠ 2 faces | integer | [0, ∞) |
-| LPIPS | VGG perceptual distance, mean over 10 views | unitless | [0, ∞) |
-| SSIM | Structural similarity, mean over 10 views | unitless | [-1, 1] |
+## Status
 
----
-
-## Composite scoring
-
-PRIME-weighted scalar using the ZKAEDI PRIME Recursively Coupled Hamiltonian:
-
-```
-H_t = H₀ + η·H_{t-1}·σ(γ·H_{t-1}) + ε·N(0, 1 + β|H_{t-1}|)
-```
-
-Parameters (convergence mode): η=0.6, γ=0.5, β=0.05, σ=0.02, steps=50.
-
-Asset-class weight tables:
-
-| Class | w_geometry | w_visual | w_topology |
-|-------|-----------|----------|------------|
-| character | 0.30 | 0.45 | 0.25 |
-| vehicle | 0.40 | 0.35 | 0.25 |
-| organic | 0.25 | 0.50 | 0.25 |
-| hard_surface | 0.45 | 0.30 | 0.25 |
-| environment | 0.35 | 0.40 | 0.25 |
-
----
-
-## Log files
-
-| File | Env var override | Content |
-|------|-----------------|---------|
-| `canaries/seal_log.jsonl` | `FIDELITY_SEAL_LOG` | Canary seal events |
-| `runs/audit.jsonl` | `FIDELITY_AUDIT_LOG` | Evaluation evidence trail |
-
----
-
-## How downstream modules call fidelity_gate
-
-Downstream modules (multiview_synth, forge_ensemble, bake_pipeline, etc.)
-follow this pattern:
-
-```python
-# In multiview_synth (Module 2):
-from fidelity_gate import evaluate, AssetClass, AuditRegistry, VerdictLabel
-
-registry = AuditRegistry()
-verdict = evaluate(
-    asset_path=synthesized_asset,
-    gt_path=reference_scan,
-    asset_class=AssetClass.CHARACTER,
-    registry=registry,
-)
-if verdict.label != VerdictLabel.PASS:
-    raise ValueError(f"Fidelity gate rejected asset: {verdict.reason}")
-```
-
----
-
-## Known limitations of v0.1
-
-<!-- filled in Phase 7 -->
-
----
-
-## Running tests
-
-```bash
-uv run pytest tests/ -v --tb=short
-```
-
-Gate commands (paste verbatim output for each phase):
-
-```bash
-# Phase 1 gate
-uv run python -c "import fidelity_gate; print(sorted(fidelity_gate.__all__))"
-
-# CLI help gate
-uv run python -m fidelity_gate.cli evaluate --help
-
-# Full test suite
-uv run pytest tests/ -v
-```
+**v0.1** — Module 1 of 6. Feature-complete for single-asset, single-class evaluate and cryptographic audit verification. Multi-asset batch processing, dynamic/user-defined asset classes, and DISTS metric activation are deferred to v0.2+. See `known_limitations_v0_1.md` for full enumeration.
