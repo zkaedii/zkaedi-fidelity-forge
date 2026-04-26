@@ -1,0 +1,3 @@
+# canaries/sealed/.gitkeep
+# GT assets are physically captured by the human after canary calibration.
+# This directory ships empty. DO NOT commit real photogrammetry assets here.
