@@ -37,9 +37,8 @@ from fidelity_gate.metrics_topology import (
     tri_quad_mix,
 )
 from fidelity_gate.composite import (
-    AssetClass,
     CompositeScore,
-    compute_composite,
+    composite_score,
 )
 from fidelity_gate.verdict import (
     Verdict,
@@ -148,9 +147,8 @@ __all__: list[str] = [
     "non_manifold_edge_count",
     "tri_quad_mix",
     # Composite
-    "AssetClass",
     "CompositeScore",
-    "compute_composite",
+    "composite_score",
     # Verdict
     "Verdict",
     "VerdictLabel",

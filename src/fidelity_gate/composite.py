@@ -1,146 +1,116 @@
-"""
-fidelity_gate.composite — PRIME-weighted composite score.
-
-Fuses geometry, visual, and topology metrics into a single scalar using the
-ZKAEDI PRIME Recursively Coupled Hamiltonian framework (η/γ/β/σ shape from
-prime_ensemble_fusion.py). Asset-class-aware weight tables encode domain priors.
-
-Determinism: numpy and torch are seeded INSIDE compute_composite() on every
-call — not at module load time. This ensures call-to-call reproducibility
-regardless of external RNG state.
-
-Parameters (convergence mode):
-    η (eta)   = 0.6   — recursive feedback strength
-    γ (gamma) = 0.5   — sigmoid sharpness (attractor focusing)
-    β (beta)  = 0.05  — noise scaling
-    σ (sigma) = 0.02  — exploration noise amplitude
-    steps     = 50    — Hamiltonian evolution timesteps
-"""
-
-from __future__ import annotations
-
 from dataclasses import dataclass
-from enum import Enum
+from typing import Tuple, List
+import math
 from pathlib import Path
 
+from fidelity_gate.metrics_geometry import chamfer_distance, fscore, is_watertight, is_manifold, normal_consistency
+from fidelity_gate.metrics_visual import ssim_score, lpips_score, dists_score
+from fidelity_gate.metrics_topology import quad_ratio, edge_flow_regularity, non_manifold_edge_count, tri_quad_mix
 
-class AssetClass(str, Enum):
-    """Supported 3D asset classes with distinct composite weight profiles."""
-    CHARACTER    = "character"
-    VEHICLE      = "vehicle"
-    ORGANIC      = "organic"
-    HARD_SURFACE = "hard_surface"
-    ENVIRONMENT  = "environment"
+@dataclass(frozen=True)
+class CompositeScore:
+    score: float            # final composite, [0, 1]
+    geo_subscore: float     # geometry domain, [0, 1]
+    vis_subscore: float     # visual domain, [0, 1]
+    top_subscore: float     # topology domain, [0, 1]
+    weights: Tuple[float, float, float]   # (w_geo, w_vis, w_top)
+    asset_class: str        # "default" | "vessel" | "character" | "artifact" | "environment" | "creature"
+    # Provenance for audit trail
+    chamfer: float
+    ssim: float
+    lpips: float
+    quad_ratio_delta: float
+    nm_edges_match: bool
+    edge_flow_regularity: float
+    warnings: Tuple[str, ...]
 
-
-# Asset-class weight tables (seeded domain priors — not learned).
-# weights[class] = (w_geometry, w_visual, w_topology)
-# All rows sum to 1.0. See implementation_plan.md for calibration note.
-ASSET_CLASS_WEIGHTS: dict[AssetClass, tuple[float, float, float]] = {
-    AssetClass.CHARACTER:    (0.30, 0.45, 0.25),
-    AssetClass.VEHICLE:      (0.40, 0.35, 0.25),
-    AssetClass.ORGANIC:      (0.25, 0.50, 0.25),
-    AssetClass.HARD_SURFACE: (0.45, 0.30, 0.25),
-    AssetClass.ENVIRONMENT:  (0.35, 0.40, 0.25),
+WEIGHTS = {
+    "default": (0.5, 0.3, 0.2),
+    "vessel": (0.4, 0.4, 0.2),
+    "character": (0.3, 0.3, 0.4),
+    "artifact": (0.5, 0.4, 0.1),
+    "environment": (0.4, 0.5, 0.1),
+    "creature": (0.3, 0.3, 0.4),
 }
 
+def _clamp(val: float, min_val: float, max_val: float) -> float:
+    return max(min_val, min(val, max_val))
 
-@dataclass
-class CompositeScore:
-    """
-    Container for PRIME-weighted composite score.
-
-    Attributes
-    ----------
-    score : float
-        Composite fidelity score in [0.0, 1.0].
-    geom_score : float
-        Normalised geometry sub-score fed into the Hamiltonian.
-    visual_score : float
-        Normalised visual sub-score.
-    topo_score : float
-        Normalised topology sub-score.
-    trajectory : list[list[float]]
-        PRIME Hamiltonian field trajectory over ``steps`` timesteps.
-        Shape: (steps+1, 3). Useful for diagnostics.
-    asset_class : AssetClass
-        The asset class used for weighting.
-    """
-    score: float
-    geom_score: float
-    visual_score: float
-    topo_score: float
-    trajectory: list[list[float]]
-    asset_class: AssetClass
-
-
-def compute_composite(
-    geom: dict[str, float | bool],
-    visual: dict[str, float],
-    topo: dict[str, float | int],
-    asset_class: AssetClass,
-    eta: float = 0.6,
-    gamma: float = 0.5,
-    beta: float = 0.05,
-    sigma: float = 0.02,
-    steps: int = 50,
-    seed: int = 42,
-) -> CompositeScore:
-    """
-    Compute PRIME-weighted composite fidelity score.
-
-    The geometry, visual, and topology metric dicts are first normalised to
-    [0,1] sub-scores, then arranged into a 3-vector H₀ = [g, v, t]. The
-    PRIME Hamiltonian evolves this field for ``steps`` timesteps:
-
-        H_t = H₀ + η·H_{t-1}·σ(γ·H_{t-1}) + ε·N(0, 1 + β·|H_{t-1}|)
-
-    The final composite score is the weighted dot product with asset-class
-    weights: score = w_g·H_final[0] + w_v·H_final[1] + w_t·H_final[2].
-
-    Determinism
-    -----------
-    ``np.random.seed(seed)`` and ``torch.manual_seed(seed)`` are called at
-    the top of this function on EVERY call, not at module load. This ensures
-    call-to-call reproducibility regardless of external RNG state.
-
-    Units
-    -----
-    score ∈ [0.0, 1.0] approximately (PRIME evolution may push slightly outside;
-    clipped to [0,1] in the return value).
-
-    Seed dependency
-    ---------------
-    Fully deterministic given fixed (geom, visual, topo, asset_class, seed).
-
-    Parameters
-    ----------
-    geom : dict
-        Output of ``compute_geometry_metrics()``. Expected keys:
-        chamfer, f001, f005, f01, watertight, manifold, normal_consistency.
-    visual : dict
-        Output of ``compute_visual_metrics()``. Expected keys: lpips, ssim, dists.
-    topo : dict
-        Output of ``compute_topology_metrics()``. Expected keys:
-        quad_ratio, edge_flow_regularity, non_manifold_edges, tri_quad_mix.
-    asset_class : AssetClass
-        Asset class for weight selection.
-    eta : float
-        Recursive feedback strength. Default 0.6 (convergence mode).
-    gamma : float
-        Sigmoid sharpness. Default 0.5.
-    beta : float
-        Noise scaling. Default 0.05.
-    sigma : float
-        Exploration noise amplitude. Default 0.02.
-    steps : int
-        Hamiltonian evolution timesteps. Default 50.
-    seed : int
-        Internal RNG seed for both numpy and torch. Default 42.
-
-    Returns
-    -------
-    CompositeScore
-        Dataclass with score, sub-scores, full trajectory, and asset_class.
-    """
-    raise NotImplementedError("Phase 5: implement compute_composite")
+def composite_score(reference_path: Path, candidate_path: Path, asset_class: str = "default") -> CompositeScore:
+    if asset_class not in WEIGHTS:
+        valid = list(WEIGHTS.keys())
+        raise ValueError(f"Invalid asset_class '{asset_class}'. Valid classes: {valid}")
+    
+    w_geo, w_vis, w_top = WEIGHTS[asset_class]
+    assert abs((w_geo + w_vis + w_top) - 1.0) < 1e-9
+    
+    warnings_list = []
+    
+    # --- Geometry ---
+    chamfer = chamfer_distance(reference_path, candidate_path)
+    if math.isnan(chamfer) or math.isinf(chamfer):
+        warnings_list.append("Geometry broken: chamfer is NaN/Inf")
+        return CompositeScore(
+            score=0.0, geo_subscore=0.0, vis_subscore=0.0, top_subscore=0.0,
+            weights=(w_geo, w_vis, w_top), asset_class=asset_class,
+            chamfer=float('nan'), ssim=float('nan'), lpips=float('nan'),
+            quad_ratio_delta=float('nan'), nm_edges_match=False,
+            edge_flow_regularity=float('nan'), warnings=tuple(warnings_list)
+        )
+    
+    # fscore returns a dict with 'f001', 'f005', 'f01'
+    fscore_dict = fscore(reference_path, candidate_path)
+    fscore_val = fscore_dict.get('f005', 0.0)
+    
+    watertight = is_watertight(candidate_path)
+    manifold = is_manifold(candidate_path)
+    nc_score = 1.0 if (watertight and manifold) else (0.5 if manifold else 0.0)
+    
+    geo_subscore = 0.5 * fscore_val + 0.3 * (1.0 - _clamp(chamfer / 0.005, 0.0, 1.0)) + 0.2 * nc_score
+    
+    # --- Visual ---
+    ssim = ssim_score(reference_path, candidate_path)
+    lpips = lpips_score(reference_path, candidate_path)
+    
+    if math.isnan(lpips) or math.isinf(lpips):
+        warnings_list.append("Visual degraded: lpips is NaN/Inf, falling back to ssim only")
+        vis_subscore = ssim
+    else:
+        vis_subscore = 0.5 * ssim + 0.5 * (1.0 - _clamp(lpips / 0.5, 0.0, 1.0))
+        
+    # --- Topology ---
+    q_ref = quad_ratio(reference_path)
+    q_cand = quad_ratio(candidate_path)
+    q_delta = abs(q_ref - q_cand)
+    
+    try:
+        nm_ref = non_manifold_edge_count(reference_path)
+        nm_cand = non_manifold_edge_count(candidate_path)
+        nm_match = (nm_ref == nm_cand)
+        ef_cand = edge_flow_regularity(candidate_path)
+        
+        top_subscore = 0.4 * (1.0 - q_delta) + 0.4 * (1.0 if nm_match else 0.0) + 0.2 * ef_cand
+    except Exception as e:
+        warnings_list.append("Topology broken: nm_count raised")
+        nm_match = False
+        ef_cand = float('nan')
+        top_subscore = 0.0
+        
+    # --- Composite ---
+    final_score = w_geo * geo_subscore + w_vis * vis_subscore + w_top * top_subscore
+    
+    return CompositeScore(
+        score=final_score,
+        geo_subscore=geo_subscore,
+        vis_subscore=vis_subscore,
+        top_subscore=top_subscore,
+        weights=(w_geo, w_vis, w_top),
+        asset_class=asset_class,
+        chamfer=chamfer,
+        ssim=ssim,
+        lpips=lpips,
+        quad_ratio_delta=q_delta,
+        nm_edges_match=nm_match,
+        edge_flow_regularity=ef_cand if not math.isnan(ef_cand) else 0.0,
+        warnings=tuple(warnings_list)
+    )
