@@ -226,3 +226,47 @@ addressed before the corpus expands.
 1.  **Sanitization**: All current and future `.obj`, `.ply`, and `.mtl` text-based fixtures must be strictly sanitized and converted to pure UTF-8 encoding. 
 2.  **Validation**: A pre-commit hook or explicit `pytest` case must be added to `test_metrics_topology.py` that verifies `f.read().decode('utf-8', errors='strict')` passes for all text-based fixtures in the `tests/fixtures/` directory. This ensures we do not harbor hidden encoding landmines in the new `zkaedi-3d-bench` corpus.
 
+
+---
+
+## 7. Phase 5.0 Probe Result — Approach A EMPIRICALLY FAILED (2026-04-26)
+
+The Phase 5.0 probe defined in §3.5 was executed against a complex
+asymmetric fixture (subdivided icosahedron with seeded micro-jitter
+and macro-spire deformation). Empirical results:
+
+  SSIM(GLB, OBJ)   = 0.99999996  (effectively 1.0)
+  LPIPS(GLB, OBJ)  = 0.00000000  (exactly zero)
+  chamfer(GLB, OBJ) = 0.00070479 (independent-sampling noise floor only)
+
+**Verdict: Approach A is FALSIFIED.** Trimesh's in-memory mesh
+normalization is aggressive enough that even complex asymmetric
+geometry produces bit-identical pixels across GLB and OBJ containers.
+Parser-divergence cannot be relied on to create a visual noise floor
+at the rendering level.
+
+**Architectural finding banked**: The format-collapse property is
+universal across all three metric domains (geometry, visual, topology)
+and applies to ALL meshes, not just spheres. Future fidelity_gate
+modules (multiview_synth, forge_ensemble, bake_pipeline, texture_uplift,
+forge_registry) cannot rely on format-resave to detect rendering
+differences. Visual noise floors must come from intentional
+perturbations.
+
+**Phase 5.1 path forward (revised recommendation)**:
+  - Visual noise floor: **Approach B (perturbed-resaved)**.
+    Probe-tune perturbation magnitude (~0.005 starting estimate)
+    so that LPIPS falls in [0.005, 0.05] — well above
+    floating-point noise but well below the deformed-fixture signal.
+  - Topology Quadrant 4: keep asymmetric_probe.glb as a generated
+    fixture; apply intentional connectivity damage to produce
+    chaotic_broken.glb per §4.
+  - Asymmetric_probe.glb itself becomes a "format-collapse witness"
+    fixture rather than a noise-floor fixture.
+
+Probe artifacts:
+  - tests/fixtures/asymmetric_probe.glb (sha256 a37bd381...)
+  - tests/fixtures/asymmetric_probe.obj (sha256 6389709c...)
+  - tests/fixtures/generate_phase5_probe_fixture.py (deterministic)
+
+Decision committed at HEAD = 97e3632 + this amendment.
