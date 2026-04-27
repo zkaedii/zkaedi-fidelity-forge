@@ -42,6 +42,7 @@ forge-fal = ["httpx>=0.25.0"]
 [project.scripts]
 fidelity-gate = "fidelity_gate.cli:main"
 forge-ensemble = "forge_ensemble.cli:main"
+forge-registry = "forge_registry.cli:main"
 
 [build-system]
 requires = ["hatchling"]
